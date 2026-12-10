@@ -76,9 +76,10 @@ describe('text roundtrip', () => {
     });
   });
 
-  it('parses explicit empty slot as null', () => {
-    const text = '{id@int,tag@str,score@float}:\n(1,,3.5)\n';
+  it('parses _ as null and rejects blank slots (v1.6)', () => {
+    const text = '{id@int,tag@str,score@float}:\n(1,_,3.5)\n';
     expect(decode(text)).toEqual({ id: 1, tag: null, score: 3.5 });
+    expect(() => decode('{id@int,tag@str,score@float}:\n(1,,3.5)\n')).toThrow(AsunError);
   });
 
   it('supports comments and multiline slices', () => {
@@ -113,9 +114,10 @@ describe('string handling', () => {
     expect(decode(encodeTyped(obj))).toEqual(obj);
   });
 
-  it('quotes string values containing @ across APIs', () => {
+  it('keeps @ as plain string content across APIs', () => {
     const obj = { message: '@Alice' };
-    expect(encode(obj)).toContain('"@Alice"');
+    // v1.6: "@" (like ":") is ordinary plain-string content in data.
+    expect(encode(obj)).toBe('{message}:\n(@Alice)\n');
     expect(decode(encode(obj))).toEqual(obj);
     expect(decode(encodeTyped(obj))).toEqual(obj);
     expect(decode(encodePretty(obj))).toEqual(obj);

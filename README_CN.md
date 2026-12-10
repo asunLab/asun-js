@@ -9,6 +9,8 @@
 
 支持**浏览器**、**Node.js**、**Deno**、**Bun** 以及任何 JS 框架：**Vue**、**React**、**Svelte**、**SolidJS** 等。
 
+文本编解码实现 **ASUN 文本语法 v1.6**（`conformance/GRAMMAR.abnf`），通过完整一致性测试（415 个解码用例、162 个编码往返用例）。
+
 
 [English Documentation](README.md)
 
@@ -108,8 +110,9 @@ console.log(decodeBinary(blob, "[{id@int, name@str, score@float}]")); // 从二�
 ```
 
 > **`encode` 与 `encodeTyped` 的区别**
-> `encode(obj)` 输出不带基本类型提示的 schema（`{id,name}`），文本更短，但 `decode` 后终端值会按字符串返回。
-> `encodeTyped(obj)` 输出带基本类型提示的 schema，适合需要保真 round-trip 的场景。
+> `encode(obj)` 输出不带基本类型提示的 schema（`{id,name}`），文本更短。没有提示的值按文本解析（`_` → null、`true`/`false`、JSON 数字，其余为字符串），
+> 编码器会给可能被误读的字符串加引号（`"42"`、`"true"`、`"_"`），因此两种形式都能保真 round-trip JS 值。
+> `encodeTyped(obj)` 额外输出基本类型提示（`@int`、`@float`、`@str`、`@bool`），解码器以提示为准。
 > `decodeBinary` 仍需传入 schema 字符串，因为二进制格式不嵌入类型信息。
 
 ---
@@ -118,37 +121,45 @@ console.log(decodeBinary(blob, "[{id@int, name@str, score@float}]")); // 从二�
 
 ### 类型推断规则
 
-| JS 值                | 推断 ASUN 类型 |
-| -------------------- | -------------- |
-| 整数 `number`        | `int`          |
-| 小数 `number`        | `float`        |
-| `true` / `false`     | `bool`         |
-| 文本                 | `str`          |
-| `null` / `undefined` | `str?`（可选） |
+| JS 值                     | 推断绑定                  | 写法               |
+| ------------------------- | ------------------------- | ------------------ |
+| 整数 `number`、`bigint`   | `int`                     | `42`               |
+| 小数 `number`             | `float`                   | `3.5`、`1.5e-7`    |
+| `true` / `false`          | `bool`                    | `true`             |
+| `string`                  | `str`                     | `Alice`、`"a,b"`   |
+| `null` / `undefined`      | 无提示                    | `_`                |
+| 普通对象                  | `@{...}`（总是输出）      | `(...)`            |
+| 数组                      | `@[...]`（总是输出）      | `[...]`            |
+| `Map`                     | `@[K:V]`（总是输出）      | `[k:v,...]`        |
 
-> **注意：** Schema 从数组的**第一个元素**推断。要让字段成为可选（`str?`），需要在第一个元素中将该字段设为 `null`。
+- Schema 由对象数组的**每一行**（以及嵌套数组的每个元素）共同推断，保证适用于所有行：某字段第 1 行为 `null`、第 2 行为对象时仍输出 `@{...}`；某些行缺少的键写作 `_`。
+- 只有 `encodeTyped` 输出基本类型提示，且仅针对类型一致的字段：`int` 与 `float` 混合时为 `float`；其他混合（或全为 null）的字段不输出提示。
+- ASUN 无法表示的值会抛出 `AsunError`：`NaN`/`Infinity`、含孤立代理项的字符串、同一字段混合对象/Map 与其他类型、键不是字符串或整数的 `Map`、顶层 `Map`、以及对象与其他值混合的顶层数组（行永远不能为 null）。
+- `-0` 写作 `0`。
 
-### `encode(obj) → string` — 无类型 schema，自动推断
+### `encode(value) → string` — 无类型 schema，自动推断
 
-将对象或对象数组序列化为 ASUN 文本，输出**不带基本类型提示**（更短）的 schema。
-解码时终端值都以**字符串**形式返回（因为 schema 未提供这些基本类型提示）：
+将值序列化为 ASUN 文本，输出**不带基本类型提示**（更短）的 schema；结构绑定总是保留：
 
 ```ts
-encode({ id: 1, name: "Alice" });
-// → '{id,name}:\n(1,Alice)\n'
+encode({ id: 1, name: "Alice", note: null });
+// → '{id,name,note}:\n(1,Alice,_)\n'
 
 encode([{ id: 1 }, { id: 2 }]);
 // → '[{id}]:\n(1),\n(2)\n'
 
+encode({ zip: "02134", n: "42", flag: "true" });
+// → '{zip,n,flag}:\n(02134,"42","true")\n'   ← 形似数字/关键字的字符串会加引号
+
 decode(encode({ id: 1, name: "Alice" }));
-// → { id: '1', name: 'Alice' }  ← 无类型 schema 下所有值都是字符串
+// → { id: 1, name: 'Alice' }
 ```
 
-如需 `decode` 还原原始标量类型，请使用 `encodeTyped`。
+标量和普通数组不带 schema：`encode(42)` → `'42'`，`encode(null)` → `'_'`，`encode([1, "a", null])` → `'[1,a,_]'`。
 
-### `encodeTyped(obj) → string` — 带基本类型提示的 schema，自动推断
+### `encodeTyped(value) → string` — 带基本类型提示的 schema，自动推断
 
-同上但输出**带基本类型提示**的 schema，decode 后能完整还原标量类型：
+同上但输出**带基本类型提示**的 schema：
 
 ```ts
 encodeTyped({ id: 1, name: "Alice", active: true });
@@ -162,21 +173,47 @@ encode({
   profile: { host: "127.0.0.1", port: 8080 },
   tags: ["blue", "fast"],
 });
-// → '{profile@{host,port},tags@[]}:\n((127.0.0.1,8080),[blue, fast])\n'
+// → '{profile@{host,port},tags@[]}:\n((127.0.0.1,8080),[blue,fast])\n'
+```
+
+Map 使用 map 绑定输出：
+
+```ts
+encodeTyped({ attrs: new Map([["age", 30], ["score", 95]]) });
+// → '{attrs@[str:int]}:\n([age:30,score:95])\n'
+encode({ attrs: new Map([["age", 30]]) });
+// → '{attrs@[:]}:\n([age:30])\n'
 ```
 
 ### `encodePretty(obj) → string` — pretty + 无类型
 
 ### `encodePrettyTyped(obj) → string` — pretty + 基本类型提示
 
-### `decode(text) → object | object[]`
+### `decode(text) → value`
 
-将 ASUN 文本反序列化为 JS 对象或数组（schema 嵌入在文本中）：
+将 ASUN 文本（语法 v1.6）反序列化为 JS 值（schema 嵌入在文本中）：
 
 ```ts
 const rec = decode("{id@int, name@str}:\n(1,Alice)\n");
 const rows = decode("[{id@int, name@str}]:\n(1,Alice),\n(2,Bob)\n");
+const attrs = decode("{m@[str:int]}:([age:30,score:95])").m; // Map { 'age' => 30, 'score' => 95 }
 ```
+
+| ASUN                            | JS 值                                                  |
+| ------------------------------- | ------------------------------------------------------ |
+| `_`                             | `null`（唯一的 null；未加引号的 `null` 是字符串 `"null"`） |
+| `true` / `false`                | boolean                                                |
+| JSON 整数（`42`、`-7`）         | `number`，超出安全整数范围时为 `bigint`                |
+| JSON 浮点数（`3.5`、`1e3`）     | `number`                                               |
+| 其他未加引号文本 / 引号字符串   | 字符串（`007`、`12:30`、`alice@x.com` 都是字符串）     |
+| 有 schema 的元组                | 普通对象                                               |
+| 无 schema 的元组（如 `@[]` 内） | 按位置排列的值数组                                     |
+| `[...]`                         | 数组                                                   |
+| `@[K:V]` 绑定下的 `[k:v,...]`   | `Map`（字符串键；`int` 键为 `number`/`bigint`）        |
+
+基本类型提示具有权威性（`{a@int}:(1.5)`、`{a@int}:("1")` 均报错；`@str` 下未加引号的 `42` 是字符串 `"42"`）。
+非法输入抛出 `AsunError`，包括空位（`(1,,3)`、`[1,]`）、元素个数不匹配、非法转义、字符串中的原始控制字符或孤立代理项、
+引号外的 `\`、重复的字段名或 map 键、浮点溢出（`1e309`）、未闭合或嵌套的注释。嵌套深度上限为 128 层。
 
 ### `encodeBinary(obj) → Uint8Array` — schema 内部推断
 
@@ -198,15 +235,18 @@ const rows = decodeBinary(data, "[{id@int, name@str}]");
 
 ## 支持的类型
 
-| Schema 类型 | JS 值              | 示例                     |
-| ----------- | ------------------ | ------------------------ |
-| `int`       | number（整数）     | `42`、`-100`             |
-| `float`     | number             | `3.14`、`-0.5`           |
-| `bool`      | `true` / `false`   | `true`、`false`          |
-| `str`       | 文本               | `Alice`、`"Carol Smith"` |
-| `T?`        | 值或 `null`        | `hello` / `null`         |
+| Schema 绑定     | JS 值                      | 数据示例                 |
+| --------------- | -------------------------- | ------------------------ |
+| `int`           | number / bigint            | `42`、`-100`             |
+| `float`         | number                     | `3.14`、`-0.5`、`1e10`   |
+| `bool`          | `true` / `false`           | `true`、`false`          |
+| `str`           | 字符串                     | `Alice`、`"Carol Smith"` |
+| `{a,b}`         | 对象                       | `(1,x)`                  |
+| `[T]`、`[]`     | 数组                       | `[1,2]`                  |
+| `[K:V]`、`[:]`  | `Map`（`K` 为 `str`/`int`）| `[a:1,b:2]`              |
 
-可选字段：在任何类型后加 `?`（`str?`、`int?`、`float?`、`bool?`）。
+任何值都可以为 null，写作 `_`。v1.6 文本语法没有 `?` 后缀（`{a@str?}` 会被拒绝）；`?` 只保留在传给
+`decodeBinary` 的 schema 字符串中，用于标记二进制的可选标记字节。
 
 ---
 
@@ -263,16 +303,19 @@ export function useAsunCodec() {
 
 ## 二进制格式
 
-小端字节序，与 asun-rs 和 asun-go 完全一致：
+基于 varint 的布局（见 SPEC §11）：
 
 | 类型    | 字节数                           |
 | ------- | -------------------------------- |
-| `int`   | 8（i64 LE）                      |
+| `int`   | zigzag + LEB128 varint           |
 | `float` | 8（f64 LE）                      |
 | `bool`  | 1                                |
-| `str`   | 4 字节长度（LE）+ UTF-8 字节     |
+| `str`   | uvarint 字节长度 + UTF-8 字节    |
 | 可选值  | 1 字节标记（0=null，1=有值）+ 值 |
-| 切片    | 4 字节元素数量（LE）+ 各元素     |
+| 切片    | uvarint 元素数量 + 各元素        |
+
+二进制 schema（`decodeBinary(data, schema)`）使用 `name@type`，可选字段加 `?` 后缀（`encodeBinary` 从第一行推断布局，
+该行中的 `null` 推断为 `str?`）。二进制不支持 Map。
 
 ---
 
@@ -318,10 +361,9 @@ MIT
 
 ## Latest Benchmarks
 
-在当前机器上使用 Node `24.14.0` 实测（全部使用新推断驱动 API）：
+Apple M4、Node `26.13.1` 上运行 `node examples/bench.js`（`encodeTyped` / `decode`）：
 
-- 扁平 1,000 条记录：ASUN typed 文本 `58,539 B`，JSON `121,451 B`，缩小 `51.8%`
-- 扁平 5,000 条记录：ASUN typed 序列化 `8.93ms`，JSON `13.27ms`
-- 大载荷 10,000 条记录：ASUN typed 序列化 `37.86ms`，JSON `20.23ms`
-- 这轮测试中 JS 版的主要优势仍然是体积和 token 节省，不是全面压过原生 JSON 的绝对速度
-- 二进制路径更偏向传输和解码场景：1,000 条记录时 BIN 体积 `72,784 B`，JSON `121,451 B`
+- 扁平 1,000 条记录：ASUN 文本 `57,534 B`，JSON `121,453 B`（缩小 `52.6%`）；二进制 `45,718 B`
+- 扁平 1,000 条 × 100 次：ASUN 序列化 `28.5ms`（JSON `8.4ms`），反序列化 `25.4ms`（JSON `20.4ms`）
+- 大载荷 10,000 条 × 10 次：ASUN 序列化 `32.9ms`（JSON `16.1ms`），反序列化 `26.2ms`（JSON `21.3ms`）
+- 吞吐（1,000 行）：文本序列化 `3.6 M` 条/秒，反序列化 `4.1 M` 条/秒；二进制序列化 `7.0 M` 条/秒（JSON `6.5 M`）

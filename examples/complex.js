@@ -79,8 +79,9 @@ console.log('4. Untyped nested decode');
     profile: { host: '127.0.0.1', port: 8080 },
     tags: ['blue', 'fast'],
   });
+  // No scalar hints: unquoted values resolve by S2, so 8080 is an integer.
   eq('untyped nested decode', decode(text), {
-    profile: { host: '127.0.0.1', port: '8080' },
+    profile: { host: '127.0.0.1', port: 8080 },
     tags: ['blue', 'fast'],
   });
 }
@@ -103,8 +104,8 @@ console.log('6. Strings and escapes');
   eq('escaped string roundtrip', decode(encodeTyped(row)), row);
 }
 
-console.log('7. Empty slots');
-eq('null slot', decode('{id@int,tag@str,score@float}:\n(1,,3.5)\n'), {
+console.log('7. Null slots');
+eq('null slot', decode('{id@int,tag@str,score@float}:\n(1,_,3.5)\n'), {
   id: 1,
   tag: null,
   score: 3.5,
@@ -147,6 +148,7 @@ console.log('10. Binary nested slice');
 
 console.log('11. Invalid schema rejection');
 throws('reject invalid schema type', () => decode('{attrs@dict}:\n(value)\n'));
+throws('reject blank slot', () => decode('{id@int,tag@str}:\n(1,)\n'));
 throws('reject invalid binary schema type', () => decodeBinary(new Uint8Array(0), '{attrs@dict}'));
 
 console.log('12. Large flat slice');

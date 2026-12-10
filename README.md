@@ -34,6 +34,8 @@ ASUN declares the schema **once** and streams data as compact tuples:
 
 Zero-dependency JavaScript/TypeScript library for **ASUN** (Array-Schema Unified Notation) — a token-efficient, schema-driven data format for LLM interactions and large-scale data transfer.
 
+The text codec implements the **ASUN text grammar v1.6** (`conformance/GRAMMAR.abnf`) and passes the full conformance suite (415 decode cases, 162 encode round-trip cases).
+
 `@athanx/asun` is the official runtime for both JavaScript and TypeScript users. It ships ESM/CJS builds and bundled `.d.ts` type declarations in a single package, so there is no separate `asun-ts` package to install.
 
 Works in **browsers**, **Node.js**, **Deno**, **Bun** and any JS framework: **Vue**, **React**, **Svelte**, **SolidJS**, etc.
@@ -108,8 +110,9 @@ console.log(decodeBinary(blob, "[{id@int, name@str, score@float}]")); // binary 
 
 > **Note on `encode` vs `encodeTyped`**
 > `encode(obj)` emits a schema without scalar hints (`{id,name}`) so the output is shorter.
-> When decoded, all values without explicit types are returned as strings.
-> Use `encodeTyped(obj)` when you need scalar hints to preserve numeric and boolean types on round-trip.
+> Values without a hint are resolved from their text (`_` → null, `true`/`false`, JSON numbers, anything else is a string),
+> and the encoder quotes strings that would otherwise read as something else (`"42"`, `"true"`, `"_"`), so both forms round-trip JS values.
+> `encodeTyped(obj)` adds scalar hints (`@int`, `@float`, `@str`, `@bool`), which decoders treat as authoritative.
 
 ---
 
@@ -117,37 +120,45 @@ console.log(decodeBinary(blob, "[{id@int, name@str, score@float}]")); // binary 
 
 ### Type inference rules
 
-| JS value             | Inferred ASUN type |
-| -------------------- | ------------------ |
-| whole `number`       | `int`              |
-| fractional `number`  | `float`            |
-| `true` / `false`     | `bool`             |
-| text                 | `str`              |
-| `null` / `undefined` | `str?` (optional)  |
+| JS value                        | Inferred binding                           | Written as          |
+| ------------------------------- | ------------------------------------------ | ------------------- |
+| whole `number`, `bigint`        | `int`                                      | `42`                |
+| fractional `number`             | `float`                                    | `3.5`, `1.5e-7`     |
+| `true` / `false`                | `bool`                                     | `true`              |
+| `string`                        | `str`                                      | `Alice`, `"a,b"`    |
+| `null` / `undefined`            | no hint                                    | `_`                 |
+| plain object                    | `@{...}` (always emitted)                  | `(...)`             |
+| array                           | `@[...]` (always emitted)                  | `[...]`             |
+| `Map`                           | `@[K:V]` (always emitted)                  | `[k:v,...]`         |
 
-> **Note:** Schema is inferred from the **first element** of an array. To make a field optional (`str?`), ensure the first element has `null` for that field.
+- The schema is inferred from **every** row of an object array (and every element of a nested array), so it fits all of them: a field that is `null` in row 1 and an object in row 2 still gets `@{...}`; a key missing from some rows is written as `_`.
+- Scalar hints are only emitted by `encodeTyped`, and only for uniform fields: `int` mixed with `float` becomes `float`; other mixtures (or all-null fields) get no hint.
+- Values ASUN cannot represent throw `AsunError`: `NaN`/`Infinity`, strings with lone surrogates, a field mixing objects/maps with other kinds, `Map` keys that are not strings or integers, a top-level `Map`, and top-level arrays mixing objects with other values (rows are never null).
+- `-0` is written `0`.
 
-### `encode(obj) → string`
+### `encode(value) → string`
 
-Serialize a plain object or array to ASUN text with an **inferred schema without scalar hints**.
-When decoded, all scalar fields without explicit hints come back as **strings**:
+Serialize a value to ASUN text with an **inferred schema without scalar hints** (structural bindings are always kept):
 
 ```ts
-encode({ id: 1, name: "Alice" });
-// → '{id,name}:\n(1,Alice)\n'
+encode({ id: 1, name: "Alice", note: null });
+// → '{id,name,note}:\n(1,Alice,_)\n'
 
 encode([{ id: 1 }, { id: 2 }]);
 // → '[{id}]:\n(1),\n(2)\n'
 
+encode({ zip: "02134", n: "42", flag: "true" });
+// → '{zip,n,flag}:\n(02134,"42","true")\n'   ← number/keyword look-alikes are quoted
+
 decode(encode({ id: 1, name: "Alice" }));
-// → { id: '1', name: 'Alice' }  ← all strings when scalar hints are omitted
+// → { id: 1, name: 'Alice' }
 ```
 
-Use `encodeTyped` when you need `decode` to restore the original types.
+Scalars and plain arrays are encoded without a schema: `encode(42)` → `'42'`, `encode(null)` → `'_'`, `encode([1, "a", null])` → `'[1,a,_]'`.
 
-### `encodeTyped(obj) → string`
+### `encodeTyped(value) → string`
 
-Same as `encode` but emits an **inferred schema with scalar hints**. Use this when you want `decode()` to restore the original scalar types:
+Same as `encode` but emits an **inferred schema with scalar hints**:
 
 ```ts
 encodeTyped({ id: 1, name: "Alice", active: true });
@@ -161,7 +172,16 @@ encode({
   profile: { host: "127.0.0.1", port: 8080 },
   tags: ["blue", "fast"],
 });
-// → '{profile@{host,port},tags@[]}:\n((127.0.0.1,8080),[blue, fast])\n'
+// → '{profile@{host,port},tags@[]}:\n((127.0.0.1,8080),[blue,fast])\n'
+```
+
+Maps are written with a map binding:
+
+```ts
+encodeTyped({ attrs: new Map([["age", 30], ["score", 95]]) });
+// → '{attrs@[str:int]}:\n([age:30,score:95])\n'
+encode({ attrs: new Map([["age", 30]]) });
+// → '{attrs@[:]}:\n([age:30])\n'
 ```
 
 ### `encodePretty(obj) → string`
@@ -172,14 +192,32 @@ Pretty-printed ASUN text with **inferred untyped** schema.
 
 Pretty-printed ASUN text with **inferred typed** schema.
 
-### `decode(text) → object | object[]`
+### `decode(text) → value`
 
-Deserialize ASUN text. The schema is embedded in the text itself:
+Deserialize ASUN text (grammar v1.6). The schema is embedded in the text itself:
 
 ```ts
 const rec = decode("{id@int, name@str}:\n(1,Alice)\n");
 const rows = decode("[{id@int, name@str}]:\n(1,Alice),\n(2,Bob)\n");
+const attrs = decode("{m@[str:int]}:([age:30,score:95])").m; // Map { 'age' => 30, 'score' => 95 }
 ```
+
+| ASUN                              | JS value                                                    |
+| --------------------------------- | ----------------------------------------------------------- |
+| `_`                               | `null` (the only null; unquoted `null` is the string `"null"`) |
+| `true` / `false`                  | boolean                                                     |
+| JSON integer (`42`, `-7`)         | `number`, or `bigint` outside the safe-integer range        |
+| JSON float (`3.5`, `1e3`)         | `number`                                                    |
+| other plain text / quoted string  | string (`007`, `12:30`, `alice@x.com` are strings)          |
+| tuple under a schema              | plain object                                                |
+| tuple without a schema (`@[]`)    | array of its positional values                              |
+| `[...]`                           | array                                                       |
+| `[k:v,...]` under `@[K:V]`        | `Map` (string keys; `number`/`bigint` keys for `int` keys)  |
+
+Scalar hints are authoritative (`{a@int}:(1.5)` and `{a@int}:("1")` are errors; under `@str` unquoted `42` is the string `"42"`).
+Malformed input throws `AsunError`, including blank slots (`(1,,3)`, `[1,]`), element-count mismatches, invalid escapes, raw control
+characters or lone surrogates in strings, a `\` outside quotes, duplicate field names or map keys, float overflow (`1e309`), and
+unterminated or nested comments. Nesting is limited to 128 levels.
 
 ### `encodeBinary(obj) → Uint8Array`
 
@@ -201,15 +239,18 @@ const rows = decodeBinary(data, "[{id@int, name@str}]");
 
 ## Supported types
 
-| Schema type | JS value         | Example                  |
-| ----------- | ---------------- | ------------------------ |
-| `int`       | number (integer) | `42`, `-100`             |
-| `float`     | number           | `3.14`, `-0.5`           |
-| `bool`      | `true` / `false` | `true`, `false`          |
-| `str`       | text             | `Alice`, `"Carol Smith"` |
-| `T?`        | value or `null`  | `hello` / `null`         |
+| Schema binding  | JS value                 | Example data             |
+| --------------- | ------------------------ | ------------------------ |
+| `int`           | number / bigint          | `42`, `-100`             |
+| `float`         | number                   | `3.14`, `-0.5`, `1e10`   |
+| `bool`          | `true` / `false`         | `true`, `false`          |
+| `str`           | string                   | `Alice`, `"Carol Smith"` |
+| `{a,b}`         | object                   | `(1,x)`                  |
+| `[T]`, `[]`     | array                    | `[1,2]`                  |
+| `[K:V]`, `[:]`  | `Map` (`K` is `str`/`int`) | `[a:1,b:2]`            |
 
-Optional fields: append `?` to any type (`str?`, `int?`, `float?`, `bool?`).
+Every value may be null, written `_`. There is no `?` suffix in the v1.6 text grammar (`{a@str?}` is rejected); the
+`?` notation survives only in the schema strings passed to `decodeBinary`, where it marks the binary option tag.
 
 ---
 
@@ -252,16 +293,19 @@ export function useAsun() {
 
 ## Binary format
 
-Little-endian layout, byte-identical to asun-rs and asun-go:
+Varint-based layout (see SPEC §11):
 
-| Type     | Bytes                                  |
-| -------- | -------------------------------------- |
-| `int`    | 8 (i64 LE)                             |
-| `float`  | 8 (f64 LE)                             |
-| `bool`   | 1                                      |
-| `str`    | 4-byte length LE + UTF-8 bytes         |
-| optional | 1-byte tag (0=null, 1=present) + value |
-| slice    | 4-byte count LE + elements             |
+| Type     | Bytes                                         |
+| -------- | --------------------------------------------- |
+| `int`    | zigzag + LEB128 varint                        |
+| `float`  | 8 (f64 LE)                                    |
+| `bool`   | 1                                             |
+| `str`    | uvarint byte length + UTF-8 bytes             |
+| optional | 1-byte tag (0=null, 1=present) + value        |
+| slice    | uvarint count + elements                      |
+
+Binary schemas (`decodeBinary(data, schema)`) use `name@type` with an optional `?` suffix for option-tagged fields
+(`encodeBinary` infers the layout from the first row; a `null` there becomes `str?`). Maps are not supported in binary.
 
 ---
 
@@ -307,12 +351,9 @@ MIT
 
 ## Latest Benchmarks
 
-Measured on this machine with Node `24.14.0`.
+`node examples/bench.js` on an Apple M4 with Node `26.13.1` (`encodeTyped` / `decode`):
 
-Headline numbers:
-
-- Flat 1,000-record dataset: ASUN text `58,539 B` vs JSON `121,451 B` (`51.8%` smaller)
-- Flat 5,000-record dataset: ASUN serialize `8.93ms` vs JSON `13.27ms`, but deserialize `20.10ms` vs JSON `16.92ms`
-- Large 10,000-record dataset: ASUN serialize `37.86ms` vs JSON `20.23ms`, deserialize `37.25ms` vs JSON `33.82ms`
-- Throughput summary on 10,000-record-style text path: ASUN text serialize ran at `0.30 M records/s` vs JSON `0.75 M`-class baseline, and deserialize was roughly at parity in this run
-- Binary path is mainly useful for decode and transport size here: on 1,000 records, BIN deserialize `4.68ms` vs JSON `2.08ms`, with payload `72,784 B` vs JSON `121,451 B`
+- Flat 1,000-record dataset: ASUN text `57,534 B` vs JSON `121,453 B` (`52.6%` smaller); binary `45,718 B`
+- Flat 1,000 records × 100: ASUN serialize `28.5ms` vs JSON `8.4ms`, deserialize `25.4ms` vs JSON `20.4ms`
+- Large 10,000 records × 10: ASUN serialize `32.9ms` vs JSON `16.1ms`, deserialize `26.2ms` vs JSON `21.3ms`
+- Throughput (1,000 rows): text serialize `3.6 M` rec/s, deserialize `4.1 M` rec/s; binary serialize `7.0 M` rec/s (JSON `6.5 M`)

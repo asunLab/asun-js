@@ -67,9 +67,9 @@ console.log('5. String escaping');
   check('escaped string roundtrip', decode(encodeTyped(row)), row);
 }
 
-console.log('6. Empty slot becomes null');
+console.log('6. _ is null');
 {
-  const text = '{id@int,tag@str,score@float}:\n(1,,3.5)\n';
+  const text = '{id@int,tag@str,score@float}:\n(1,_,3.5)\n';
   check('null slot', decode(text), { id: 1, tag: null, score: 3.5 });
 }
 
