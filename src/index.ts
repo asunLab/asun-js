@@ -1,8 +1,9 @@
 /**
  * ASUN (Array-Schema Unified Notation) — JavaScript/TypeScript runtime.
  *
- * The text codec implements ASUN text grammar v1.6
- * (`conformance/GRAMMAR.abnf`, semantic rules S1–S11).
+ * The text codec implements ASUN text grammar v1.7
+ * (`conformance/GRAMMAR.abnf`, semantic rules S1–S14). The encoders write
+ * the canonical text encoding (`conformance/canonical/CANONICAL.md`, C1–C13).
  *
  * API:
  *   encode(value)                  → string  (structural bindings only)
@@ -17,13 +18,17 @@
  *   _                    ↔ null (undefined is encoded as _ as well)
  *   true / false         ↔ boolean
  *   integer literal      ↔ number, or bigint outside the safe-integer range
+ *                          (decoding accepts [-2^63, 2^64-1], S4)
  *   float literal        ↔ number (NaN/Infinity cannot be encoded; a literal
  *                          that overflows to Infinity is a decode error)
  *   string               ↔ string
- *   tuple under a schema ↔ plain object
- *   tuple without schema ↔ array of the positional values
+ *   tuple under a schema ↔ plain object (a tuple without one is an error, S13)
  *   array                ↔ array
  *   map (`@[K:V]`)       ↔ Map (string keys; number/bigint for integer keys)
+ *
+ * Every object field is a column (S12): its non-null values must all have one
+ * kind (number, string, boolean, object, array or map), in the decoded text
+ * and in the values given to the encoders.
  *
  * Binary decode still requires an explicit schema because binary payloads do
  * not embed type information.
@@ -94,6 +99,12 @@ interface TextField {
   name: string;
   bind: Binding;
   safe: boolean;
+  /**
+   * S12 column of an unhinted field: its index in the per-decode kind table
+   * (Parser.cols), unique within the top-level schema; -1 for every other
+   * binding, whose values have one kind already.
+   */
+  col: number;
 }
 
 function mkBinding(
@@ -169,12 +180,25 @@ function fastDecimal(m: number, digits: number, scale: number): number {
   return scale >= 0 ? m / POW10[scale]! : m * POW10[-scale]!;
 }
 
-function bigOrNumber(token: string): number | bigint {
+const INT_MIN = -(2n ** 63n);
+const INT_MAX = 2n ** 64n - 1n;
+
+/** An integer literal that is not a safe integer; null outside [-2^63, 2^64-1] (S4). */
+function bigOrNumber(token: string): number | bigint | null {
   const n = Number(token);
+  if (Number.isSafeInteger(n)) return n;
   // Beyond 2^53 a double can no longer represent every integer exactly;
   // preserve precision by returning a BigInt instead.
-  return Number.isSafeInteger(n) ? n : BigInt(token);
+  const b = BigInt(token);
+  return b < INT_MIN || b > INT_MAX ? null : b;
 }
+
+// S12 column kinds of unhinted values (0: no non-null value yet).
+const K_NUM = 1;
+const K_STR = 2;
+const K_BOOL = 3;
+const K_ARRAY = 4;
+const COLUMN_KINDS = ["", "number", "string", "boolean", "array"];
 
 // ===========================================================================
 // Text decoder
@@ -185,7 +209,27 @@ function bigOrNumber(token: string): number | bigint {
 // cached schema, parsing it again would yield the same fields.
 const HEADER_CACHE_SIZE = 8;
 const HEADER_CACHE_MAX_LEN = 2048;
-const headerCache: { text: string; fields: TextField[] }[] = [];
+const headerCache: { text: string; fields: TextField[]; depth: number; ncols: number }[] = [];
+
+/** Bracket depth (C13) of a schema text: brackets in strings and comments do not count. */
+function schemaDepth(t: string): number {
+  let d = 0;
+  let max = 0;
+  for (let i = 0; i < t.length; i++) {
+    const c = t.charCodeAt(i);
+    if (c === 0x22) {
+      for (i++; i < t.length && t.charCodeAt(i) !== 0x22; i++) if (t.charCodeAt(i) === 0x5c) i++;
+    } else if (c === 0x2f && t.charCodeAt(i + 1) === 0x2a) {
+      const e = t.indexOf("*/", i + 2);
+      i = e < 0 ? t.length : e + 1;
+    } else if (c === 0x7b || c === 0x28 || c === 0x5b) {
+      if (++d > max) max = d;
+    } else if (c === 0x7d || c === 0x29 || c === 0x5d) {
+      d--;
+    }
+  }
+  return max;
+}
 
 /** Copies a (possibly sliced) string so the cache does not pin a large input. */
 function detach(s: string): string {
@@ -201,12 +245,21 @@ class Parser {
   pos: number;
   len: number;
   depth: number;
+  /** Columns (unhinted fields) of the document's schema. */
+  ncols: number;
+  /**
+   * S12 state: the kind of each column's first non-null value, or null while
+   * no schema is used more than once (a lone tuple cannot mix kinds).
+   */
+  cols: number[] | null;
 
   constructor(src: string) {
     this.src = src;
     this.pos = 0;
     this.len = src.length;
     this.depth = 0;
+    this.ncols = 0;
+    this.cols = null;
   }
 
   err(msg: string): never {
@@ -215,6 +268,25 @@ class Parser {
 
   enter(): void {
     if (++this.depth > MAX_DEPTH) this.err(`nesting deeper than ${MAX_DEPTH} levels`);
+  }
+
+  /** Starts S12 column tracking: a schema is about to be used repeatedly. */
+  trackColumns(): void {
+    const n = this.ncols;
+    if (n === 0) return;
+    const cols: number[] = [];
+    for (let i = 0; i < n; i++) cols.push(0);
+    this.cols = cols;
+  }
+
+  /** S12: column `f` (kind so far `prev`) got a value of kind `k` at `at`. */
+  column(f: TextField, prev: number, k: number, at: number): void {
+    if (prev === 0) {
+      this.cols![f.col] = k;
+      return;
+    }
+    this.pos = at;
+    this.err(`column ${JSON.stringify(f.name)} changes kind: ${COLUMN_KINDS[prev]}, then ${COLUMN_KINDS[k]}`);
   }
 
   /** ows = *( WSP / CR / LF / comment ). Comments do not nest. */
@@ -291,17 +363,20 @@ class Parser {
       const e = headerCache[i]!;
       // slice + === compares flat strings faster than startsWith.
       if (s.slice(p, p + e.text.length) === e.text) {
+        if (this.depth + e.depth > MAX_DEPTH) break; // parse it again: reports the error
         if (i > 0) {
           headerCache.splice(i, 1);
           headerCache.unshift(e);
         }
         this.pos = p + e.text.length;
+        this.ncols = e.ncols;
         return e.fields;
       }
     }
     const fields = this.schema();
     if (this.pos - p <= HEADER_CACHE_MAX_LEN) {
-      headerCache.unshift({ text: detach(s.slice(p, this.pos)), fields });
+      const text = detach(s.slice(p, this.pos));
+      headerCache.unshift({ text, fields, depth: schemaDepth(text), ncols: this.ncols });
       if (headerCache.length > HEADER_CACHE_SIZE) headerCache.pop();
     }
     return fields;
@@ -319,7 +394,10 @@ class Parser {
   }
 
   rowsForm(): AsunObj[] {
+    // C13: the schema sits inside the outer `[`; the rows do not.
+    this.enter();
     const fields = this.topSchema();
+    this.depth--;
     const s = this.src;
     this.skipWs();
     if (s.charCodeAt(this.pos) !== 0x5d) this.err(`expected ']' after '[{schema}'`);
@@ -330,6 +408,7 @@ class Parser {
     this.skipWs();
     const rows: AsunObj[] = [];
     if (this.pos >= this.len) return rows; // S9: zero rows
+    this.trackColumns();
     for (;;) {
       if (s.charCodeAt(this.pos) !== 0x28) {
         this.err(
@@ -389,7 +468,7 @@ class Parser {
         bind = this.bindingExpr();
         this.skipWs();
       }
-      fields.push({ name, bind, safe: isSafeKey(name) });
+      fields.push({ name, bind, safe: isSafeKey(name), col: bind === AUTO_BIND ? this.ncols++ : -1 });
       const c = s.charCodeAt(this.pos);
       if (c === 0x2c) {
         this.pos++;
@@ -567,6 +646,8 @@ class Parser {
     this.peek();
     const obj: AsunObj = {};
     const n = fields.length;
+    // S12: tracking is on before the first tuple of a repeated schema.
+    const cols = this.cols;
     for (let i = 0; i < n; i++) {
       if (i > 0) {
         const c = this.peek();
@@ -578,7 +659,7 @@ class Parser {
         this.peek();
       }
       const f = fields[i]!;
-      const v = this.parseValue(f.bind);
+      const v = cols !== null && f.col >= 0 ? this.autoColumn(f, cols) : this.parseValue(f.bind);
       if (f.safe) obj[f.name] = v;
       else setField(obj, f.name, v);
     }
@@ -592,41 +673,12 @@ class Parser {
     return obj;
   }
 
-  /** A tuple without schema (untyped context): its positional values. */
-  autoTuple(): unknown[] {
-    const s = this.src;
-    this.enter();
-    this.pos++; // (
-    this.skipWs();
-    const out: unknown[] = [];
-    if (s.charCodeAt(this.pos) === 0x29) {
-      this.pos++;
-      this.depth--;
-      return out;
-    }
-    for (;;) {
-      out.push(this.parseAuto());
-      this.skipWs();
-      const c = s.charCodeAt(this.pos);
-      if (c === 0x2c) {
-        this.pos++;
-        this.skipWs();
-        continue;
-      }
-      if (c === 0x29) {
-        this.pos++;
-        this.depth--;
-        return out;
-      }
-      this.err(this.pos >= this.len ? `unterminated tuple` : `expected ',' or ')' in tuple`);
-    }
-  }
-
   parseArray(elem: Binding): unknown[] {
     const s = this.src;
     this.enter();
     this.pos++; // [
     const out: unknown[] = [];
+    if (elem.kind === B_STRUCT && this.cols === null && this.ncols !== 0) this.trackColumns();
     if (this.peek() === 0x5d) {
       this.pos++;
       this.depth--;
@@ -662,9 +714,25 @@ class Parser {
       return out;
     }
     const val = b.elem!;
+    if (val.kind === B_STRUCT && this.cols === null && this.ncols !== 0) this.trackColumns();
+    // S11: with the key type omitted, every key has the type of the first.
+    let strKeys = 0; // 0: no key yet, 1: string keys, 2: integer keys
     for (;;) {
       const at = this.pos;
       const key = this.mapKey(b.key);
+      if (b.key === KEY_ANY) {
+        const kk = typeof key === "string" ? 1 : 2;
+        if (kk !== strKeys) {
+          if (strKeys !== 0) {
+            this.pos = at;
+            this.err(
+              `map key ${JSON.stringify(String(key))} is ${kk === 1 ? "a string" : "an integer"}, ` +
+                `but the map's first key is ${kk === 1 ? "an integer" : "a string"}: all keys of a map have one type`,
+            );
+          }
+          strKeys = kk;
+        }
+      }
       this.skipWs();
       if (s.charCodeAt(this.pos) !== 0x3a) this.err(`expected ':' after map key`);
       this.pos++;
@@ -727,14 +795,65 @@ class Parser {
     return v;
   }
 
-  /** An element with no binding: S2 resolution. */
+  /** parseAuto for column `f` while S12 tracking is on: also checks its kind. */
+  autoColumn(f: TextField, cols: number[]): unknown {
+    const s = this.src;
+    const p = this.pos;
+    const c = s.charCodeAt(p);
+    let v: unknown;
+    let k = K_STR;
+    if (c === 0x22) {
+      v = this.parseQuoted();
+    } else if (c === 0x5b) {
+      v = this.parseArray(AUTO_BIND);
+      k = K_ARRAY;
+    } else {
+      if (c === 0x28) this.unboundTuple();
+      const end = this.scanPlain(false);
+      if (end === p) this.noValue();
+      // S2: resolve() inlined, with the kind of each outcome.
+      const n = end - p;
+      if (c <= 0x39) {
+        if (c === 0x2d || c >= 0x30) {
+          const num = this.numberToken(p, end, false);
+          if (num !== undefined) {
+            v = num;
+            k = K_NUM;
+          }
+        }
+      } else if (c === 0x5f) {
+        if (n === 1) return null;
+      } else if (c === 0x74) {
+        if (n === 4 && s.charCodeAt(p + 1) === 0x72 && s.charCodeAt(p + 2) === 0x75 && s.charCodeAt(p + 3) === 0x65) {
+          v = true;
+          k = K_BOOL;
+        }
+      } else if (c === 0x66) {
+        if (n === 5 && s.startsWith("false", p)) {
+          v = false;
+          k = K_BOOL;
+        }
+      }
+      if (k === K_STR) v = s.slice(p, end);
+    }
+    const prev = cols[f.col]!;
+    if (prev !== k) this.column(f, prev, k, p);
+    return v;
+  }
+
+  /** S13: a tuple where no schema gives it fields. */
+  unboundTuple(): never {
+    this.err(`a tuple needs a schema: only {schema}:, [{schema}]: and @{...} / @[{...}] / @[K:{...}] bindings give one`);
+  }
+
+  /** An element with no binding: S2 resolution (autoColumn repeats it). */
   parseAuto(): unknown {
     const s = this.src;
     const p = this.pos;
     const c = s.charCodeAt(p);
     if (c === 0x22) return this.parseQuoted();
     if (c === 0x5b) return this.parseArray(AUTO_BIND);
-    if (c === 0x28) return this.autoTuple();
+    if (c === 0x28) this.unboundTuple();
     const end = this.scanPlain(false);
     if (end === p) this.noValue();
     return this.resolve(p, end);
@@ -809,7 +928,7 @@ class Parser {
     return false;
   }
 
-  /** S2: resolve the plain token s[p, end). */
+  /** S2: resolve the plain token s[p, end). Keep autoColumn in step. */
   resolve(p: number, end: number): unknown {
     const s = this.src;
     const c = s.charCodeAt(p);
@@ -859,7 +978,7 @@ class Parser {
     }
     if (i === end) {
       if (i - digits <= 15) return neg ? (v === 0 ? 0 : -v) : v;
-      return bigOrNumber(s.slice(p, end));
+      return this.bigInt(p, end);
     }
     if (intOnly) return undefined;
     let nd = i - digits; // significant digits accumulated in v
@@ -950,8 +1069,18 @@ class Parser {
     }
     if (!this.tokenEndsAt(i)) this.badHint("int");
     this.pos = i;
-    if (i - digits > 15) return bigOrNumber(s.slice(p, i));
+    if (i - digits > 15) return this.bigInt(p, i);
     return neg ? (v === 0 ? 0 : -v) : v;
+  }
+
+  /** The integer literal s[p, end) of more than 15 digits (S4). */
+  bigInt(p: number, end: number): number | bigint {
+    const v = bigOrNumber(this.src.slice(p, end));
+    if (v === null) {
+      this.pos = p;
+      this.err(`integer literal outside the range [-2^63, 2^64-1]`);
+    }
+    return v;
   }
 
   /** @float: an integer or float literal or "_" (S3, S4). */
@@ -1229,6 +1358,8 @@ class Parser {
 // is observed and the shapes are unified, so the schema fits all of them.
 // Fields whose values contain objects or maps always get a structural
 // binding (S8); `encodeTyped` adds scalar hints where a field is uniform.
+// An object field is a column (C7, S12): its non-null values must have one
+// kind. Array elements and map values may mix scalar kinds.
 
 const S_NULL = 0; // only null / undefined seen so far
 const S_BOOL = 1;
@@ -1254,6 +1385,13 @@ class Shape {
   written = false; // a tuple was already emitted with this (struct) shape
   elem: Shape | null = null; // S_ARRAY element / S_MAP value
   key: number = MK_NONE; // S_MAP key kind
+  col: string | null = null; // field name when this is an object field (a column)
+}
+
+function columnShape(name: string): Shape {
+  const sh = new Shape();
+  sh.col = name;
+  return sh;
 }
 
 const KIND_NAMES = ["null", "bool", "int", "float", "string", "scalar", "object", "array", "map"];
@@ -1263,7 +1401,9 @@ function kindOf(v: unknown): number {
     case "string":
       return S_STR;
     case "number":
-      if (Number.isInteger(v) && (v as number) < 1e21 && (v as number) > -1e21) return S_INT;
+      // C3: a safe integer other than -0 is an integer; every other finite
+      // number (non-integral, -0, or integral beyond 2^53 - 1) is a float.
+      if (Number.isSafeInteger(v)) return v !== 0 || 1 / (v as number) > 0 ? S_INT : S_FLOAT;
       if (!Number.isFinite(v)) throw new AsunError(`cannot encode non-finite number ${v}`);
       return S_FLOAT;
     case "boolean":
@@ -1297,13 +1437,28 @@ function conflict(a: number, b: number): AsunError {
   );
 }
 
+// C7 / S12 kinds: integers and floats are one kind.
+const COLUMN_KIND_NAMES = ["null", "boolean", "number", "number", "string", "scalar", "object", "array", "map"];
+
+/** A value of kind `k` where `sh` (kind `cur`) cannot take it. */
+function mismatch(sh: Shape, cur: number, k: number): AsunError {
+  if (sh.col === null) return conflict(cur, k);
+  return new AsunError(
+    `mixed-column: column ${JSON.stringify(sh.col)} changes kind: ` +
+      `${COLUMN_KIND_NAMES[cur]}, then ${COLUMN_KIND_NAMES[k]} (an object field holds one kind of value)`,
+  );
+}
+
 function tooDeep(): AsunError {
   return new AsunError(`nesting deeper than ${MAX_DEPTH} levels (cyclic value?)`);
 }
 
-/** Checks that an array placed where no binding exists holds no objects/maps. */
+/**
+ * Checks that an array placed where no binding exists holds no objects/maps.
+ * `depth` is the number of brackets open once `arr`'s own `[` is (C13).
+ */
 function checkUnbound(arr: unknown[], depth: number): void {
-  if (depth >= MAX_DEPTH) throw tooDeep();
+  if (depth > MAX_DEPTH) throw tooDeep();
   for (let i = 0; i < arr.length; i++) {
     const k = kindOf(arr[i]);
     if (k === S_ARRAY) checkUnbound(arr[i] as unknown[], depth + 1);
@@ -1311,13 +1466,38 @@ function checkUnbound(arr: unknown[], depth: number): void {
   }
 }
 
+/** C9: a key is a string or an integer (a safe-integer number or a bigint). */
 function mapKeyKind(k: unknown): number {
   if (typeof k === "string") return MK_STR;
   if (typeof k === "bigint") return MK_INT;
-  if (typeof k === "number" && Number.isInteger(k) && k < 1e21 && k > -1e21) return MK_INT;
+  if (typeof k === "number" && Number.isSafeInteger(k)) return MK_INT;
+  if (typeof k === "number" && Number.isInteger(k)) {
+    throw new AsunError(`map key ${k} is not a safe integer; use a bigint key`);
+  }
   throw new AsunError(
     `map keys must be strings or integers, got ${typeof k === "number" ? k : typeof k}`,
   );
+}
+
+/**
+ * A scalar of kind `k` (S_BOOL..S_STR) at a non-null shape of another kind
+ * `cur` (not S_ANY): integers and floats make a float; other mixtures of
+ * scalars (and of scalars with plain arrays) are allowed only where the
+ * shape is not a column.
+ */
+function shiftScalar(sh: Shape, cur: number, k: number): void {
+  if ((cur === S_INT && k === S_FLOAT) || (cur === S_FLOAT && k === S_INT)) {
+    sh.kind = S_FLOAT;
+  } else if (sh.col !== null) {
+    throw mismatch(sh, cur, k);
+  } else if (cur <= S_STR) {
+    sh.kind = S_ANY;
+  } else if (cur === S_ARRAY && !needsBinding(sh.elem)) {
+    sh.kind = S_ANY;
+    sh.elem = null;
+  } else {
+    throw conflict(cur, k);
+  }
 }
 
 /** Folds the value `v` into the shape `sh`. */
@@ -1327,17 +1507,8 @@ function observe(sh: Shape, v: unknown, depth: number): void {
   const cur = sh.kind;
   if (k <= S_STR) {
     if (cur === k || cur === S_ANY) return;
-    if (cur === S_NULL) {
-      sh.kind = k;
-    } else if (cur <= S_STR) {
-      sh.kind =
-        (cur === S_INT && k === S_FLOAT) || (cur === S_FLOAT && k === S_INT) ? S_FLOAT : S_ANY;
-    } else if (cur === S_ARRAY && !needsBinding(sh.elem)) {
-      sh.kind = S_ANY;
-      sh.elem = null;
-    } else {
-      throw conflict(cur, k);
-    }
+    if (cur === S_NULL) sh.kind = k;
+    else shiftScalar(sh, cur, k);
     return;
   }
   if (depth >= MAX_DEPTH) throw tooDeep();
@@ -1347,7 +1518,7 @@ function observe(sh: Shape, v: unknown, depth: number): void {
       sh.kind = S_ARRAY;
       sh.elem = new Shape();
     } else if (cur !== S_ARRAY) {
-      if (cur > S_ANY) throw conflict(cur, k);
+      if (cur > S_ANY || sh.col !== null) throw mismatch(sh, cur, k);
       checkUnbound(arr, depth + 1); // scalar + plain array: no binding
       sh.kind = S_ANY;
       return;
@@ -1363,7 +1534,7 @@ function observe(sh: Shape, v: unknown, depth: number): void {
       sh.kids = [];
       sh.index = new Map();
     } else if (cur !== S_STRUCT) {
-      throw conflict(cur, k);
+      throw mismatch(sh, cur, k);
     }
     observeStruct(sh, v as AsunObj, depth + 1);
     return;
@@ -1373,14 +1544,15 @@ function observe(sh: Shape, v: unknown, depth: number): void {
     sh.kind = S_MAP;
     sh.elem = new Shape();
   } else if (cur !== S_MAP) {
-    throw conflict(cur, k);
+    throw mismatch(sh, cur, k);
   }
+  // Values are observed in document (C9 key) order, as FusedEmitter does, so
+  // a struct field list is the union in first-written order either way.
   const e = sh.elem!;
-  for (const [mk, mv] of v as Map<unknown, unknown>) {
-    const kk = mapKeyKind(mk);
-    if (sh.key !== kk) sh.key = sh.key === MK_NONE ? kk : MK_ANY;
-    observe(e, mv, depth + 1);
-  }
+  const m = v as Map<unknown, unknown>;
+  const keys = sortedKeys(m, sh);
+  if (keys === null) for (const mv of m.values()) observe(e, mv, depth + 1);
+  else for (let i = 0; i < keys.length; i++) observe(e, m.get(keys[i]), depth + 1);
 }
 
 function observeStruct(sh: Shape, obj: AsunObj, depth: number): void {
@@ -1397,7 +1569,7 @@ function observeStruct(sh: Shape, obj: AsunObj, depth: number): void {
       if (found === undefined) {
         idx = names.length;
         names.push(key);
-        kids.push(new Shape());
+        kids.push(columnShape(key));
         sh.index!.set(key, idx);
         if (key in Object.prototype) sh.guarded = true;
       } else {
@@ -1520,37 +1692,184 @@ function encodeMapKey(k: unknown): string {
   return needsQuote(k) || k.indexOf(":") >= 0 ? quote(k) : k;
 }
 
-/** bare-name = 1*( ALPHA / DIGIT / "_" ); digit-only names are quoted too. */
+/** C6: bare when the name matches bare-name = 1*( ALPHA / DIGIT / "_" ). */
 function encodeFieldName(name: string): string {
   const n = name.length;
-  let allDigits = true;
   for (let i = 0; i < n; i++) {
     const c = name.charCodeAt(i);
     if (c >= 0x80 || NAME_CHAR[c] !== 1) return quote(name);
-    if (c < 0x30 || c > 0x39) allDigits = false;
   }
-  return n === 0 || allDigits ? quote(name) : name;
+  return n === 0 ? quote(name) : name;
 }
 
+/** A JS number as an integer (C2) or a float (C3), by the C3 JS rule. */
 function formatNumber(v: number): string {
+  if (Number.isSafeInteger(v) && (v !== 0 || 1 / v > 0)) return String(v);
+  return formatFloat(v);
+}
+
+/**
+ * C3 float text for a number that is not a safe integer (other than -0).
+ * String() already gives the shortest round-trip digits (nearest, then even);
+ * only the layout differs from C3: plain decimal for 1e-5 <= |v| < 1e16 with
+ * ".0" on integral values, exponent form `D[.DDD]e[-]N` otherwise.
+ */
+function formatFloat(v: number): string {
+  const a = v < 0 ? -v : v;
+  // Below 2^53 a float is non-integral, and String() writes plain decimal
+  // from 1e-6 up to 1e21.
+  if (a >= 1e-5 && a < 9007199254740992) return String(v);
+  return formatFloatSlow(v, a);
+}
+
+function formatFloatSlow(v: number, a: number): string {
+  if (a === 0) return 1 / v < 0 ? "-0.0" : "0.0";
   if (!Number.isFinite(v)) throw new AsunError(`cannot encode non-finite number ${v}`);
-  // String() is the shortest round-trip form and always matches <number>:
-  // "42", "-0.5", "1.5e-7", "1e+21". -0 is written 0.
-  return v === 0 ? "0" : String(v);
+  if (a >= 1e-5 && a < 1e16) return String(v) + ".0"; // integral, 2^53 <= |v| < 1e16
+  let s = String(a);
+  if (a < 1e-5) {
+    // 1e-6 <= a < 1e-5 is "0.00000DDD"; smaller values are already "D[.DDD]e-N".
+    if (s.charCodeAt(0) === 0x30) {
+      const d = s.slice(7);
+      s = (d.length === 1 ? d : d.charAt(0) + "." + d.slice(1)) + "e-6";
+    }
+  } else if (a < 1e21) {
+    // Integer digits "DDD000": exponent from the digit count.
+    let end = s.length;
+    while (s.charCodeAt(end - 1) === 0x30) end--;
+    s = (end === 1 ? s.charAt(0) : s.charAt(0) + "." + s.slice(1, end)) + "e" + (s.length - 1);
+  } else {
+    const e = s.indexOf("e"); // "D[.DDD]e+N": drop the "+"
+    s = s.slice(0, e + 1) + s.slice(e + 2);
+  }
+  return v < 0 ? "-" + s : s;
+}
+
+// --- maps (C9) ---------------------------------------------------------------
+
+/** Unicode code point order (= UTF-8 byte order), not UTF-16 code-unit order. */
+function compareStr(a: string, b: string): number {
+  const n = a.length < b.length ? a.length : b.length;
+  for (let i = 0; i < n; i++) {
+    let x = a.charCodeAt(i);
+    let y = b.charCodeAt(i);
+    if (x !== y) {
+      if (x >= 0xd800 && y >= 0xd800) {
+        // Surrogates (U+10000 and up) sort after U+E000..U+FFFF.
+        x += x >= 0xe000 ? -0x800 : 0x2000;
+        y += y >= 0xe000 ? -0x800 : 0x2000;
+      }
+      return x - y;
+    }
+  }
+  return a.length - b.length;
+}
+
+/** Code point order a < b; the native comparison when it agrees. */
+function strBefore(a: string, b: string): boolean {
+  const x = a.charCodeAt(0);
+  const y = b.charCodeAt(0);
+  // Different first units below U+D800: UTF-16 order is code point order.
+  if (x < y && y < 0xd800) return true;
+  if (y < x && x < 0xd800) return false;
+  return compareStr(a, b) < 0;
+}
+
+/**
+ * C9 key order: integer keys (number / bigint) numerically, strings by code
+ * point. (A map cannot mix the two; sortedKeys rejects that first.)
+ */
+function compareKeys(a: unknown, b: unknown): number {
+  const as = typeof a === "string";
+  if (as !== (typeof b === "string")) return as ? 1 : -1;
+  if (as) {
+    const x = (a as string).charCodeAt(0);
+    const y = (b as string).charCodeAt(0);
+    if (x !== y && x < 0xd800 && y < 0xd800) return x - y;
+    return compareStr(a as string, b as string);
+  }
+  return (a as number) < (b as number) ? -1 : (a as number) > (b as number) ? 1 : 0;
+}
+
+function showKey(k: unknown): string {
+  return typeof k === "string" ? JSON.stringify(k) : String(k);
+}
+
+/**
+ * Checks every key of `m` and returns the keys in C9 order, or null when `m`
+ * already iterates in that order (then nothing is copied or sorted). The keys
+ * of one map are all strings or all integers (S11). With a shape, the key
+ * kind is folded into `sh.key` (maps at one position may differ).
+ */
+function sortedKeys(m: Map<unknown, unknown>, sh: Shape | null): unknown[] | null {
+  let kind = MK_NONE;
+  let inOrder = true;
+  let first = true;
+  let prev: unknown;
+  for (const k of m.keys()) {
+    let kk: number;
+    if (typeof k === "string") {
+      kk = MK_STR;
+      if (inOrder && !first && typeof prev === "string" && !strBefore(prev, k)) inOrder = false;
+    } else {
+      kk = mapKeyKind(k);
+      if (inOrder && !first && (typeof prev === "string" || !((prev as number) < (k as number)))) inOrder = false;
+    }
+    if (kind !== kk) {
+      if (kind !== MK_NONE) {
+        throw new AsunError(
+          `mixed-keys: a map mixes integer and string keys (${showKey(prev)} and ${showKey(k)}); ` +
+            `all keys of one map must have one type`,
+        );
+      }
+      kind = kk;
+    }
+    first = false;
+    prev = k;
+  }
+  if (sh !== null && kind !== sh.key && kind !== MK_NONE) sh.key = sh.key === MK_NONE ? kind : MK_ANY;
+  // Strictly ascending keys cannot hold two that write the same text.
+  if (inOrder) return null;
+  const keys = Array.from(m.keys());
+  const n = keys.length;
+  if (n > 16) {
+    keys.sort(compareKeys);
+  } else {
+    // Insertion sort: cheaper than Array#sort with a comparator for small maps.
+    for (let i = 1; i < n; i++) {
+      const v = keys[i];
+      let j = i - 1;
+      while (j >= 0 && compareKeys(keys[j], v) > 0) {
+        keys[j + 1] = keys[j];
+        j--;
+      }
+      keys[j + 1] = v;
+    }
+  }
+  // Only a number and a bigint of one value compare equal (`1` and `1n`).
+  for (let i = 1; i < n; i++) {
+    if (compareKeys(keys[i - 1], keys[i]) === 0) {
+      throw new AsunError(`duplicate map key ${String(keys[i])} (a number and a bigint)`);
+    }
+  }
+  return keys;
 }
 
 // --- schema text -----------------------------------------------------------
 
-/** Binding text for a shape ("" means: no binding). */
-function bindingText(sh: Shape, typed: boolean): string {
+/**
+ * Binding text for a shape ("" means: no binding). `sep` separates fields:
+ * "," for compact text, ", " for the pretty encoders (see PrettyFmt).
+ */
+function bindingText(sh: Shape, typed: boolean, sep: string): string {
   switch (sh.kind) {
     case S_STRUCT:
-      return structText(sh, typed);
+      return structText(sh, typed, sep);
     case S_ARRAY:
-      return `[${bindingText(sh.elem!, typed)}]`;
+      return `[${bindingText(sh.elem!, typed, sep)}]`;
     case S_MAP: {
       const key = typed ? (sh.key === MK_STR ? "str" : sh.key === MK_INT ? "int" : "") : "";
-      return `[${key}:${bindingText(sh.elem!, typed)}]`;
+      return `[${key}:${bindingText(sh.elem!, typed, sep)}]`;
     }
     case S_INT:
       return typed ? "int" : "";
@@ -1564,14 +1883,14 @@ function bindingText(sh: Shape, typed: boolean): string {
   return ""; // S_NULL / S_ANY: no hint
 }
 
-function structText(sh: Shape, typed: boolean): string {
+function structText(sh: Shape, typed: boolean, sep: string): string {
   const names = sh.names!;
   const kids = sh.kids!;
   let out = "{";
   for (let i = 0; i < names.length; i++) {
-    if (i > 0) out += ",";
+    if (i > 0) out += sep;
     out += encodeFieldName(names[i]!);
-    const b = bindingText(kids[i]!, typed);
+    const b = bindingText(kids[i]!, typed, sep);
     if (b !== "") out += "@" + b;
   }
   return out + "}";
@@ -1582,31 +1901,39 @@ function structText(sh: Shape, typed: boolean): string {
 let flatHeaderNames: string[] = [];
 let flatHeaderKinds: number[] = [];
 let flatHeaderTyped = false;
+let flatHeaderSep = "";
 let flatHeaderText = "";
 
-function topStructText(sh: Shape, typed: boolean): string {
+function topStructText(sh: Shape, typed: boolean, sep: string): string {
   const names = sh.names!;
   const kids = sh.kids!;
   const n = names.length;
-  let hit = typed === flatHeaderTyped && n === flatHeaderNames.length;
+  let hit = typed === flatHeaderTyped && sep === flatHeaderSep && n === flatHeaderNames.length;
   for (let i = 0; i < n; i++) {
     const k = kids[i]!.kind;
-    if (k > S_ANY) return structText(sh, typed);
+    if (k > S_ANY) return structText(sh, typed, sep);
     if (hit && (names[i] !== flatHeaderNames[i] || (typed && k !== flatHeaderKinds[i]))) hit = false;
   }
   if (hit) return flatHeaderText;
-  const text = structText(sh, typed);
+  const text = structText(sh, typed, sep);
   flatHeaderNames = names.slice();
   flatHeaderKinds = kids.map((k) => k.kind);
   flatHeaderTyped = typed;
+  flatHeaderSep = sep;
   flatHeaderText = text;
   return text;
 }
 
 // --- data text ---------------------------------------------------------------
 
+/** `sep` separates elements: "," for compact text, ", " for pretty. */
 class Emitter {
   out = "";
+  sep: string;
+
+  constructor(sep: string) {
+    this.sep = sep;
+  }
 
   value(v: unknown, sh: Shape): void {
     if (v === null || v === undefined) {
@@ -1626,7 +1953,7 @@ class Emitter {
     const g = sh.guarded;
     this.out += "(";
     for (let i = 0; i < names.length; i++) {
-      if (i > 0) this.out += ",";
+      if (i > 0) this.out += this.sep;
       this.value(fieldOf(obj, names[i]!, g), kids[i]!);
     }
     this.out += ")";
@@ -1635,7 +1962,7 @@ class Emitter {
   array(arr: unknown[], elem: Shape): void {
     this.out += "[";
     for (let i = 0; i < arr.length; i++) {
-      if (i > 0) this.out += ",";
+      if (i > 0) this.out += this.sep;
       this.value(arr[i], elem);
     }
     this.out += "]";
@@ -1643,12 +1970,22 @@ class Emitter {
 
   map(m: Map<unknown, unknown>, val: Shape): void {
     this.out += "[";
-    let first = true;
-    for (const [k, v] of m) {
-      if (!first) this.out += ",";
-      first = false;
-      this.out += encodeMapKey(k) + ":";
-      this.value(v, val);
+    const keys = sortedKeys(m, null);
+    if (keys === null) {
+      let first = true;
+      for (const [k, v] of m) {
+        if (!first) this.out += this.sep;
+        first = false;
+        this.out += encodeMapKey(k) + ":";
+        this.value(v, val);
+      }
+    } else {
+      for (let i = 0; i < keys.length; i++) {
+        if (i > 0) this.out += this.sep;
+        const k = keys[i];
+        this.out += encodeMapKey(k) + ":";
+        this.value(m.get(k), val);
+      }
     }
     this.out += "]";
   }
@@ -1677,7 +2014,7 @@ class Emitter {
     } else if (Array.isArray(v)) {
       this.out += "[";
       for (let i = 0; i < v.length; i++) {
-        if (i > 0) this.out += ",";
+        if (i > 0) this.out += this.sep;
         this.scalar(v[i]);
       }
       this.out += "]";
@@ -1696,6 +2033,11 @@ class Emitter {
 class FusedEmitter {
   out = "";
   stale = false;
+  sep: string;
+
+  constructor(sep: string) {
+    this.sep = sep;
+  }
 
   value(v: unknown, sh: Shape, depth: number): void {
     const k = kindOf(v);
@@ -1706,21 +2048,12 @@ class FusedEmitter {
     const cur = sh.kind;
     if (k <= S_STR) {
       if (cur !== k && cur !== S_ANY) {
-        if (cur === S_NULL) {
-          sh.kind = k;
-        } else if (cur <= S_STR) {
-          sh.kind =
-            (cur === S_INT && k === S_FLOAT) || (cur === S_FLOAT && k === S_INT) ? S_FLOAT : S_ANY;
-        } else if (cur === S_ARRAY && !needsBinding(sh.elem)) {
-          sh.kind = S_ANY;
-          sh.elem = null;
-        } else {
-          throw conflict(cur, k);
-        }
+        if (cur === S_NULL) sh.kind = k;
+        else shiftScalar(sh, cur, k);
       }
       if (k === S_STR) this.out += encodeStr(v as string);
-      else if (k === S_INT) this.out += typeof v === "bigint" ? v.toString() : v === 0 ? "0" : String(v);
-      else if (k === S_FLOAT) this.out += String(v);
+      else if (k === S_INT) this.out += typeof v === "bigint" ? v.toString() : String(v);
+      else if (k === S_FLOAT) this.out += formatFloat(v as number);
       else this.out += v ? "true" : "false";
       return;
     }
@@ -1731,11 +2064,11 @@ class FusedEmitter {
         sh.kind = S_ARRAY;
         sh.elem = new Shape();
       } else if (cur !== S_ARRAY) {
-        if (cur > S_ANY) throw conflict(cur, k);
+        if (cur > S_ANY || sh.col !== null) throw mismatch(sh, cur, k);
         checkUnbound(arr, depth + 1);
         sh.kind = S_ANY;
         sh.elem = null;
-        const e = new Emitter();
+        const e = new Emitter(this.sep);
         e.scalar(arr);
         this.out += e.out;
         return;
@@ -1743,7 +2076,7 @@ class FusedEmitter {
       const elem = sh.elem!;
       this.out += "[";
       for (let i = 0; i < arr.length; i++) {
-        if (i > 0) this.out += ",";
+        if (i > 0) this.out += this.sep;
         this.value(arr[i], elem, depth + 1);
       }
       this.out += "]";
@@ -1756,7 +2089,7 @@ class FusedEmitter {
         sh.kids = [];
         sh.index = new Map();
       } else if (cur !== S_STRUCT) {
-        throw conflict(cur, k);
+        throw mismatch(sh, cur, k);
       }
       this.tuple(v as AsunObj, sh, depth + 1);
       return;
@@ -1765,18 +2098,27 @@ class FusedEmitter {
       sh.kind = S_MAP;
       sh.elem = new Shape();
     } else if (cur !== S_MAP) {
-      throw conflict(cur, k);
+      throw mismatch(sh, cur, k);
     }
     const val = sh.elem!;
+    const m = v as Map<unknown, unknown>;
+    const keys = sortedKeys(m, sh);
     this.out += "[";
-    let first = true;
-    for (const [mk, mv] of v as Map<unknown, unknown>) {
-      const kk = mapKeyKind(mk);
-      if (sh.key !== kk) sh.key = sh.key === MK_NONE ? kk : MK_ANY;
-      if (!first) this.out += ",";
-      first = false;
-      this.out += encodeMapKey(mk) + ":";
-      this.value(mv, val, depth + 1);
+    if (keys === null) {
+      let first = true;
+      for (const [mk, mv] of m) {
+        if (!first) this.out += this.sep;
+        first = false;
+        this.out += encodeMapKey(mk) + ":";
+        this.value(mv, val, depth + 1);
+      }
+    } else {
+      for (let i = 0; i < keys.length; i++) {
+        if (i > 0) this.out += this.sep;
+        const mk = keys[i];
+        this.out += encodeMapKey(mk) + ":";
+        this.value(m.get(mk), val, depth + 1);
+      }
     }
     this.out += "]";
   }
@@ -1804,7 +2146,7 @@ class FusedEmitter {
         if (sh.index!.get(key) === undefined) {
           sh.index!.set(key, names.length);
           names.push(key);
-          sh.kids!.push(new Shape());
+          sh.kids!.push(columnShape(key));
           if (key in Object.prototype) sh.guarded = true;
         }
       }
@@ -1815,7 +2157,7 @@ class FusedEmitter {
     const g = sh.guarded;
     this.out += "(";
     for (let i = 0; i < names.length; i++) {
-      if (i > 0) this.out += ",";
+      if (i > 0) this.out += this.sep;
       this.value(fieldOf(obj, names[i]!, g), kids[i]!, depth);
     }
     this.out += ")";
@@ -1826,82 +2168,71 @@ const ANY_SHAPE = new Shape();
 ANY_SHAPE.kind = S_ANY;
 
 function compactText(v: unknown, sh: Shape): string {
-  const e = new Emitter();
+  const e = new Emitter(",");
   e.value(v, sh);
   return e.out;
 }
 
-const PRETTY_MAX_WIDTH = 100;
-
-/** Pretty form: containers wider than PRETTY_MAX_WIDTH go one element per line. */
-function prettyText(v: unknown, sh: Shape, indent: string): string {
-  const compact = compactText(v, sh);
-  if (compact.length <= PRETTY_MAX_WIDTH + 1 || v === null || v === undefined) return compact;
-  const inner = indent + "  ";
-  const parts: string[] = [];
-  let open: string;
-  let close: string;
+/** Brackets of the binding text of a shape (0 when it writes none). */
+function bindingDepth(sh: Shape): number {
   if (sh.kind === S_STRUCT) {
-    const names = sh.names!;
+    let d = 0;
     const kids = sh.kids!;
-    for (let i = 0; i < names.length; i++)
-      parts.push(inner + prettyText(fieldOf(v as AsunObj, names[i]!, sh.guarded), kids[i]!, inner));
-    open = "(";
-    close = ")";
-  } else if (sh.kind === S_MAP) {
-    for (const [k, val] of v as Map<unknown, unknown>)
-      parts.push(inner + encodeMapKey(k) + ":" + prettyText(val, sh.elem!, inner));
-    open = "[";
-    close = "]";
-  } else if (Array.isArray(v)) {
-    const elem = sh.kind === S_ARRAY ? sh.elem! : ANY_SHAPE;
-    for (let i = 0; i < v.length; i++) parts.push(inner + prettyText(v[i], elem, inner));
-    open = "[";
-    close = "]";
-  } else {
-    return compact;
+    for (let i = 0; i < kids.length; i++) {
+      const k = kids[i]!;
+      if (k.kind >= S_STRUCT) d = Math.max(d, bindingDepth(k));
+    }
+    return d + 1;
   }
-  if (parts.length === 0) return compact;
-  return `${open}\n${parts.join(",\n")}\n${indent}${close}`;
+  if (sh.kind === S_ARRAY || sh.kind === S_MAP) return bindingDepth(sh.elem!) + 1;
+  return 0;
+}
+
+/**
+ * C13 for the rows form: data depth is checked while emitting (as for a
+ * single object), but the schema `[{...}]` is one bracket deeper than the
+ * binding of a row.
+ */
+function checkRowsDepth(sh: Shape): void {
+  if (bindingDepth(sh) + 1 > MAX_DEPTH) throw tooDeep();
 }
 
 function isRow(v: unknown): boolean {
   return typeof v === "object" && v !== null && !Array.isArray(v) && !(v instanceof Map);
 }
 
-function encodeText(value: unknown, typed: boolean, pretty: boolean): string {
+/**
+ * Encoded text (C1) with `sep` after every separating comma: "," gives the
+ * compact form; ", " gives the input of the pretty layout (PrettyFmt). A
+ * top-level plain array or scalar is always compact (C12 copies it as is).
+ */
+function encodeText(value: unknown, typed: boolean, sep: string): string {
   if (Array.isArray(value)) {
     const n = value.length;
     let rows = n > 0;
     for (let i = 0; rows && i < n; i++) rows = isRow(value[i]);
     if (rows) {
       // [{schema}]:(row),(row),...
-      if (!pretty) {
-        const sh = new Shape();
-        const f = new FusedEmitter();
-        const parts: string[] = new Array(n);
-        for (let i = 0; i < n && !f.stale; i++) {
-          f.out = "";
-          f.value(value[i], sh, 0);
-          parts[i] = f.out;
-        }
-        if (!f.stale) return `[${topStructText(sh, typed)}]:\n` + parts.join(",\n") + "\n";
-      }
       const sh = new Shape();
-      for (let i = 0; i < n; i++) observe(sh, value[i], 0);
-      const header = `[${structText(sh, typed)}]:\n`;
-      if (pretty) {
-        const parts: string[] = [];
-        for (let i = 0; i < n; i++) parts.push(prettyText(value[i], sh, ""));
-        return header + parts.join(",\n") + "\n";
+      const f = new FusedEmitter(sep);
+      const parts: string[] = new Array(n);
+      for (let i = 0; i < n && !f.stale; i++) {
+        f.out = "";
+        f.value(value[i], sh, 0);
+        parts[i] = f.out;
       }
-      const e = new Emitter();
-      e.out = header;
+      checkRowsDepth(sh);
+      if (!f.stale) return `[${topStructText(sh, typed, sep)}]:` + parts.join(sep);
+      const sh2 = new Shape();
+      for (let i = 0; i < n; i++) observe(sh2, value[i], 0);
+      checkRowsDepth(sh2);
+      const e = new Emitter(sep);
+      e.out = `[${structText(sh2, typed, sep)}]:`;
       for (let i = 0; i < n; i++) {
-        if (i > 0) e.out += ",\n";
-        e.tuple(value[i] as AsunObj, sh);
+        if (i > 0) e.out += sep;
+        e.tuple(value[i] as AsunObj, sh2);
       }
-      return e.out + "\n";
+      return e.out;
     }
     // Plain array: there is no binding at the top level, so it cannot hold
     // objects or maps (and rows are never null).
@@ -1920,41 +2251,290 @@ function encodeText(value: unknown, typed: boolean, pretty: boolean): string {
   }
   if (isRow(value)) {
     // {schema}:(tuple)
-    if (!pretty) {
-      const sh = new Shape();
-      const f = new FusedEmitter();
-      f.value(value, sh, 0);
-      if (!f.stale) return `${topStructText(sh, typed)}:\n` + f.out + "\n";
-    }
     const sh = new Shape();
-    observe(sh, value, 0);
-    const header = `${structText(sh, typed)}:\n`;
-    if (pretty) return header + prettyText(value, sh, "") + "\n";
-    const e = new Emitter();
-    e.out = header;
-    e.tuple(value as AsunObj, sh);
-    return e.out + "\n";
+    const f = new FusedEmitter(sep);
+    f.value(value, sh, 0);
+    if (!f.stale) return `${topStructText(sh, typed, sep)}:` + f.out;
+    const sh2 = new Shape();
+    observe(sh2, value, 0);
+    const e = new Emitter(sep);
+    e.out = `${structText(sh2, typed, sep)}:`;
+    e.tuple(value as AsunObj, sh2);
+    return e.out;
   }
   kindOf(value); // rejects NaN / Infinity
   return compactText(value, ANY_SHAPE);
 }
 
+// --- pretty layout (C12) -------------------------------------------------------
+//
+// C12 defines pretty text as a pure function of the compact text: the reflow
+// of asun-rs `pretty_format`, with ", " after every separating comma inside
+// an inline group and no trailing newline, widths in UTF-8 bytes of the
+// compact text. PrettyFmt computes that function from the *spaced* text the
+// encoder writes with sep ", " instead: there every separating comma (one
+// outside a quoted string; the encoder quotes every string, name or key
+// that contains a comma) is followed by one space, so an inline group is a
+// verbatim slice, an expanded group splits at ", ", and a group's compact
+// width is its spaced width minus one per separator. The text is the
+// encoder's own output, so it is well formed: brackets balance, `[{` only
+// opens an array-of-struct binding, and it holds no comments.
+
+const PRETTY_MAX_WIDTH = 100;
+const NON_ASCII = /[^\x00-\x7f]/;
+const INDENTS: string[] = [""];
+
+/** Code units of the quoted string at `i` (which is '"'). */
+function quotedLen(src: string, i: number): number {
+  const n = src.length;
+  for (let j = i + 1; j < n; ) {
+    const d = src.charCodeAt(j);
+    if (d === 0x5c) j += 2;
+    else if (d === 0x22) return j + 1 - i;
+    else j++;
+  }
+  return n - i;
+}
+
+/** UTF-8 bytes of one code unit; a surrogate pair counts 4 on its first unit. */
+function utf8Units(c: number): number {
+  return c < 0x80 ? 1 : c < 0x800 ? 2 : c >= 0xdc00 && c <= 0xdfff ? 0 : c >= 0xd800 && c <= 0xdbff ? 4 : 3;
+}
+
+class PrettyFmt {
+  src: string;
+  ascii: boolean;
+  out = "";
+  pos = 0;
+  depth = 0;
+
+  constructor(src: string) {
+    this.src = src;
+    this.ascii = !NON_ASCII.test(src);
+  }
+
+  /**
+   * Index of the closer of the group opened at `start` when the group's
+   * compact form is at most PRETTY_MAX_WIDTH UTF-8 bytes wide, else -1.
+   */
+  closeWithin(start: number): number {
+    const s = this.src;
+    const n = s.length;
+    const ascii = this.ascii;
+    let depth = 0;
+    let bytes = 0;
+    for (let i = start; i < n; ) {
+      const c = s.charCodeAt(i);
+      if (c === 0x22) {
+        const a = quotedLen(s, i);
+        if (ascii) bytes += a;
+        else for (let j = i; j < i + a; j++) bytes += utf8Units(s.charCodeAt(j));
+        if (bytes > PRETTY_MAX_WIDTH) return -1;
+        i += a;
+        continue;
+      }
+      if (c === 0x2c) {
+        i += 2; // ", ": the space is not in the compact text
+        if (++bytes > PRETTY_MAX_WIDTH) return -1;
+        continue;
+      }
+      if (c === 0x7b || c === 0x28 || c === 0x5b) depth++;
+      else if ((c === 0x7d || c === 0x29 || c === 0x5d) && --depth === 0) return bytes < PRETTY_MAX_WIDTH ? i : -1;
+      if ((bytes += ascii ? 1 : utf8Units(c)) > PRETTY_MAX_WIDTH) return -1;
+      i++;
+    }
+    return -1;
+  }
+
+  indent(): void {
+    const d = this.depth;
+    while (INDENTS.length <= d) INDENTS.push(INDENTS[INDENTS.length - 1]! + "  ");
+    this.out += INDENTS[d]!;
+  }
+
+  /** `{schema}:(tuple)` */
+  objectTop(): void {
+    const s = this.src;
+    this.group();
+    if (s.charCodeAt(this.pos) !== 0x3a) return;
+    this.out += ":";
+    this.pos++;
+    const close = this.closeWithin(this.pos);
+    if (close >= 0) {
+      this.out += s.slice(this.pos, close + 1);
+      this.pos = close + 1;
+    } else {
+      this.out += "\n";
+      this.depth++;
+      this.indent();
+      this.group();
+      this.depth--;
+    }
+  }
+
+  /** `[{schema}]:(row),(row),...`: one row per line, indented. */
+  arrayTop(): void {
+    const s = this.src;
+    const n = s.length;
+    this.out += "[";
+    this.pos++;
+    this.group();
+    this.out += "]:";
+    this.pos += 2;
+    this.depth++;
+    // Each row starts a line; zero rows leave `[{...}]:` alone (C12: no
+    // trailing newline).
+    if (this.pos < n) this.out += "\n";
+    while (this.pos < n) {
+      this.indent();
+      this.group();
+      if (this.pos >= n) break;
+      this.pos += 2; // ", "
+      this.out += ",\n";
+    }
+    this.depth--; // C12: no trailing newline
+  }
+
+  group(): void {
+    const s = this.src;
+    const pos = this.pos;
+    const close = this.closeWithin(pos);
+    if (close >= 0) {
+      this.out += s.slice(pos, close + 1);
+      this.pos = close + 1;
+      return;
+    }
+    if (s.charCodeAt(pos) === 0x5b && s.charCodeAt(pos + 1) === 0x7b) {
+      // `[{...}]` (array-of-struct binding): the brackets stay fused.
+      this.out += "[";
+      this.pos++;
+      this.group();
+      this.out += "]";
+      this.pos++;
+      return;
+    }
+    // Expanded: one element per line, then the closer on its own line.
+    this.out += s.charAt(pos) + "\n";
+    this.pos++;
+    this.depth++;
+    for (;;) {
+      this.indent();
+      this.element();
+      if (s.charCodeAt(this.pos) !== 0x2c) break;
+      this.pos += 2; // ", "
+      this.out += ",\n";
+    }
+    this.depth--;
+    this.out += "\n";
+    this.indent();
+    this.out += s.charAt(this.pos);
+    this.pos++;
+  }
+
+  /** One slot or entry: up to the next separator or closer at this level. */
+  element(): void {
+    const s = this.src;
+    const n = s.length;
+    let seg = this.pos;
+    while (this.pos < n) {
+      const c = s.charCodeAt(this.pos);
+      if (c === 0x2c || c === 0x29 || c === 0x7d || c === 0x5d) break;
+      if (c === 0x7b || c === 0x28 || c === 0x5b) {
+        if (seg < this.pos) this.out += s.slice(seg, this.pos);
+        this.group();
+        seg = this.pos;
+      } else if (c === 0x22) {
+        this.pos += quotedLen(s, this.pos);
+      } else {
+        this.pos++;
+      }
+    }
+    if (seg < this.pos) this.out += s.slice(seg, this.pos);
+  }
+}
+
+/**
+ * Layout of one spaced group at `depth`. Its compact width is at most its
+ * spaced width, and a code unit is at most 3 UTF-8 bytes, so a short group
+ * fits without a scan.
+ */
+function layoutGroup(g: string, depth: number): string {
+  const n = g.length;
+  if (n <= PRETTY_MAX_WIDTH / 3 || (n <= PRETTY_MAX_WIDTH && !NON_ASCII.test(g))) return g;
+  const f = new PrettyFmt(g);
+  f.depth = depth;
+  f.group();
+  return f.out;
+}
+
+/** C12 pretty layout, from the spaced text of `encodeText(.., ", ")`. */
+function prettyLayout(spaced: string): string {
+  const c = spaced.charCodeAt(0);
+  const top = c === 0x7b ? 1 : c === 0x5b && spaced.charCodeAt(1) === 0x7b ? 2 : 0;
+  if (top === 0) return spaced; // plain array or scalar: compact, verbatim
+  const f = new PrettyFmt(spaced);
+  if (top === 1) f.objectTop();
+  else f.arrayTop();
+  return f.out;
+}
+
 /** Encodes a value with an inferred schema carrying structural bindings only. */
 export function encode(value: unknown): string {
-  return encodeText(value, false, false);
+  return encodeText(value, false, ",");
 }
 
 /** Like `encode`, plus scalar hints (`@int`, `@float`, `@str`, `@bool`). */
 export function encodeTyped(value: unknown): string {
-  return encodeText(value, true, false);
+  return encodeText(value, true, ",");
 }
 
+/**
+ * C12 pretty text. Rows and single objects are laid out from the pieces the
+ * fused encoder produces (header, one string per row), as PrettyFmt.arrayTop
+ * and objectTop would lay out the joined text; the rest takes prettyLayout.
+ */
+function encodePrettyText(value: unknown, typed: boolean): string {
+  const sep = ", ";
+  if (Array.isArray(value)) {
+    const n = value.length;
+    let rows = n > 0;
+    for (let i = 0; rows && i < n; i++) rows = isRow(value[i]);
+    if (!rows) return encodeText(value, typed, ","); // plain array: verbatim
+    const sh = new Shape();
+    const f = new FusedEmitter(sep);
+    const parts: string[] = new Array(n);
+    for (let i = 0; i < n && !f.stale; i++) {
+      f.out = "";
+      f.value(value[i], sh, 0);
+      parts[i] = f.out;
+    }
+    if (f.stale) return prettyLayout(encodeText(value, typed, sep));
+    checkRowsDepth(sh);
+    let out = "[" + layoutGroup(topStructText(sh, typed, sep), 0) + "]:\n";
+    for (let i = 0; i < n; i++) out += (i > 0 ? ",\n  " : "  ") + layoutGroup(parts[i]!, 1);
+    return out; // C12: no trailing newline
+  }
+  if (isRow(value)) {
+    const sh = new Shape();
+    const f = new FusedEmitter(sep);
+    f.value(value, sh, 0);
+    if (f.stale) return prettyLayout(encodeText(value, typed, sep));
+    const head = layoutGroup(topStructText(sh, typed, sep), 0);
+    const tuple = layoutGroup(f.out, 1);
+    // An inline tuple follows the ":"; an expanded one starts on a new line.
+    return tuple === f.out ? head + ":" + tuple : head + ":\n  " + tuple;
+  }
+  return encodeText(value, typed, ",");
+}
+
+/** `encode` output in the canonical pretty layout (C12). */
 export function encodePretty(value: unknown): string {
-  return encodeText(value, false, true);
+  return encodePrettyText(value, false);
 }
 
+/** `encodeTyped` output in the canonical pretty layout (C12). */
 export function encodePrettyTyped(value: unknown): string {
-  return encodeText(value, true, true);
+  return encodePrettyText(value, true);
 }
 
 // ===========================================================================

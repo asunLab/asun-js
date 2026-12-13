@@ -9,7 +9,8 @@
 
 支持**浏览器**、**Node.js**、**Deno**、**Bun** 以及任何 JS 框架：**Vue**、**React**、**Svelte**、**SolidJS** 等。
 
-文本编解码实现 **ASUN 文本语法 v1.6**（`conformance/GRAMMAR.abnf`），通过完整一致性测试（415 个解码用例、162 个编码往返用例）。
+文本编解码实现 **ASUN 文本语法 v1.7**（`conformance/GRAMMAR.abnf`），通过完整一致性测试（468 个解码用例、162 个编码往返用例）。编码器输出**规范文本编码**（`conformance/canonical/CANONICAL.md`，规则 C1–C13）：
+每个值只有一种逐字节确定的写法，所有 ASUN 编码器共用。
 
 
 [English Documentation](README.md)
@@ -123,8 +124,8 @@ console.log(decodeBinary(blob, "[{id@int, name@str, score@float}]")); // 从二�
 
 | JS 值                     | 推断绑定                  | 写法               |
 | ------------------------- | ------------------------- | ------------------ |
-| 整数 `number`、`bigint`   | `int`                     | `42`               |
-| 小数 `number`             | `float`                   | `3.5`、`1.5e-7`    |
+| 安全整数 `number`、`bigint` | `int`                   | `42`               |
+| 其他 `number`（小数、`-0`、超出 ±(2^53−1)） | `float` | `3.5`、`-0.0`、`1e16` |
 | `true` / `false`          | `bool`                    | `true`             |
 | `string`                  | `str`                     | `Alice`、`"a,b"`   |
 | `null` / `undefined`      | 无提示                    | `_`                |
@@ -133,9 +134,21 @@ console.log(decodeBinary(blob, "[{id@int, name@str, score@float}]")); // 从二�
 | `Map`                     | `@[K:V]`（总是输出）      | `[k:v,...]`        |
 
 - Schema 由对象数组的**每一行**（以及嵌套数组的每个元素）共同推断，保证适用于所有行：某字段第 1 行为 `null`、第 2 行为对象时仍输出 `@{...}`；某些行缺少的键写作 `_`。
-- 只有 `encodeTyped` 输出基本类型提示，且仅针对类型一致的字段：`int` 与 `float` 混合时为 `float`；其他混合（或全为 null）的字段不输出提示。
-- ASUN 无法表示的值会抛出 `AsunError`：`NaN`/`Infinity`、含孤立代理项的字符串、同一字段混合对象/Map 与其他类型、键不是字符串或整数的 `Map`、顶层 `Map`、以及对象与其他值混合的顶层数组（行永远不能为 null）。
-- `-0` 写作 `0`。
+- 对象的每个字段是一**列**（语法 v1.7 S12）：该字段在所有行、对象数组或 Map 的所有元素中的非 null 值必须属于同一种类——
+  数字（`number` 与 `bigint`，整数或非整数）、字符串、布尔、对象、数组或 `Map`。`[{zip: 90210}, {zip: "007"}]`、
+  `[{v: 1}, {v: [1]}]` 会抛出 `AsunError`（`mixed-column`）。数组元素与 Map 的值不是列，可以混合：`{v: [1, "a", true]}` 合法。
+- 只有 `encodeTyped` 输出基本类型提示，且仅针对类型一致的字段：`int` 与 `float` 混合时为 `float`；种类混合的数组元素或
+  Map 值（以及全为 null 的字段）不输出提示。
+- ASUN 无法表示的值会抛出 `AsunError`：`NaN`/`Infinity`、含孤立代理项的字符串、种类混合的列（见上）、键不是字符串或整数的 `Map`（整数键须为安全整数 `number` 或 `bigint`）、整数键与字符串键混合的 `Map`（`mixed-keys`）、写出相同文本的两个键（`1` 与 `1n`）、顶层 `Map`、以及任何位置含有对象或 `Map`、但元素又不全是对象的顶层数组（如 `[{a:1}, null]`、`[[{a:1}]]`；行永远不能为 null，普通数组也没有放绑定的位置）。
+- 数字：整数写成十进制。浮点数使用最短的可往返数字；`1e-5 <= |x| < 1e16` 时写成普通小数（`0.1`、`123.25`、
+  `9007199254740992.0`），否则写成指数形式且不带 `+`（`1e16`、`1e21`、`1.5e-7`、`1e-6`）。`-0` 是浮点数 `-0.0`。
+  安全整数永远不加 `.0`，即使在 `@float` 字段中（`[1,2.5]` 推断为 `@[float]`）。
+- `Map` 条目按键排序输出，与插入顺序无关：整数键按数值排序，字符串键按 Unicode 码点排序（即 UTF-8 字节序，
+  而不是 JS 字符串默认的 UTF-16 顺序）。Map 的对象值也按这个顺序合并字段。同一个 Map 的键要么全是整数，要么全是字符串；
+  不同行的 Map 可以不同。
+- 匹配 `[A-Za-z0-9_]+` 的字段名不加引号（`65`、`007`、`true`），其他字段名加引号。字段按 JS 属性顺序排列，
+  因此 `"65"` 这类整数形式的键排在最前。
+- `encode` / `encodeTyped` 的输出在字符串之外没有空白或换行，结尾也没有换行。
 
 ### `encode(value) → string` — 无类型 schema，自动推断
 
@@ -143,13 +156,13 @@ console.log(decodeBinary(blob, "[{id@int, name@str, score@float}]")); // 从二�
 
 ```ts
 encode({ id: 1, name: "Alice", note: null });
-// → '{id,name,note}:\n(1,Alice,_)\n'
+// → '{id,name,note}:(1,Alice,_)'
 
 encode([{ id: 1 }, { id: 2 }]);
-// → '[{id}]:\n(1),\n(2)\n'
+// → '[{id}]:(1),(2)'
 
 encode({ zip: "02134", n: "42", flag: "true" });
-// → '{zip,n,flag}:\n(02134,"42","true")\n'   ← 形似数字/关键字的字符串会加引号
+// → '{zip,n,flag}:(02134,"42","true")'   ← 形似数字/关键字的字符串会加引号
 
 decode(encode({ id: 1, name: "Alice" }));
 // → { id: 1, name: 'Alice' }
@@ -163,7 +176,7 @@ decode(encode({ id: 1, name: "Alice" }));
 
 ```ts
 encodeTyped({ id: 1, name: "Alice", active: true });
-// → '{id@int,name@str,active@bool}:\n(1,Alice,true)\n'
+// → '{id@int,name@str,active@bool}:(1,Alice,true)'
 ```
 
 即使在无类型模式下，嵌套对象和数组也会保留结构支架：
@@ -173,25 +186,47 @@ encode({
   profile: { host: "127.0.0.1", port: 8080 },
   tags: ["blue", "fast"],
 });
-// → '{profile@{host,port},tags@[]}:\n((127.0.0.1,8080),[blue,fast])\n'
+// → '{profile@{host,port},tags@[]}:((127.0.0.1,8080),[blue,fast])'
 ```
 
 Map 使用 map 绑定输出：
 
 ```ts
 encodeTyped({ attrs: new Map([["age", 30], ["score", 95]]) });
-// → '{attrs@[str:int]}:\n([age:30,score:95])\n'
+// → '{attrs@[str:int]}:([age:30,score:95])'
 encode({ attrs: new Map([["age", 30]]) });
-// → '{attrs@[:]}:\n([age:30])\n'
+// → '{attrs@[:]}:([age:30])'
+encode({ m: new Map([["b", 1], ["a", 2]]) });
+// → '{m@[:]}:([a:2,b:1])'   ← 键已排序
+encode({ m: new Map([[10, 1], [2, 2]]) });
+// → '{m@[:]}:([2:2,10:1])'
+encode({ m: new Map([["b", 1], [10, 2]]) });
+// 抛出 AsunError（mixed-keys）：同一个 Map 不能混合整数键与字符串键
 ```
 
 ### `encodePretty(obj) → string` — pretty + 无类型
 
+即 `encode` 的输出按规范美化布局排版：宽度不超过 100 个 UTF-8 字节（按紧凑文本计算）的分组（`{...}`、`(...)`、`[...]`）
+保持在一行内，元素之间用 `, ` 分隔；更宽的分组每个元素占一行，缩进两个空格。对象数组的每一行数据各占一行。
+结尾没有换行；顶层普通数组和标量与 `encode` 的输出完全相同。
+
+```ts
+encodePretty({ name: "Ann", addr: { city: "NYC", zip: 10001 }, tags: ["a", "b"] });
+// → '{name, addr@{city, zip}, tags@[]}:(Ann, (NYC, 10001), [a, b])'
+```
+
 ### `encodePrettyTyped(obj) → string` — pretty + 基本类型提示
+
+即 `encodeTyped` 的输出，布局同上：
+
+```ts
+encodePrettyTyped([{ id: 1, name: "Alice" }, { id: 2, name: "Bob" }]);
+// → '[{id@int, name@str}]:\n  (1, Alice),\n  (2, Bob)'
+```
 
 ### `decode(text) → value`
 
-将 ASUN 文本（语法 v1.6）反序列化为 JS 值（schema 嵌入在文本中）：
+将 ASUN 文本（语法 v1.7）反序列化为 JS 值（schema 嵌入在文本中）：
 
 ```ts
 const rec = decode("{id@int, name@str}:\n(1,Alice)\n");
@@ -203,17 +238,28 @@ const attrs = decode("{m@[str:int]}:([age:30,score:95])").m; // Map { 'age' => 3
 | ------------------------------- | ------------------------------------------------------ |
 | `_`                             | `null`（唯一的 null；未加引号的 `null` 是字符串 `"null"`） |
 | `true` / `false`                | boolean                                                |
-| JSON 整数（`42`、`-7`）         | `number`，超出安全整数范围时为 `bigint`                |
+| JSON 整数（`42`、`-7`）         | `number`，超出安全整数范围时为 `bigint`；只接受 [-2^63, 2^64-1] |
 | JSON 浮点数（`3.5`、`1e3`）     | `number`                                               |
 | 其他未加引号文本 / 引号字符串   | 字符串（`007`、`12:30`、`alice@x.com` 都是字符串）     |
-| 有 schema 的元组                | 普通对象                                               |
-| 无 schema 的元组（如 `@[]` 内） | 按位置排列的值数组                                     |
+| 有 schema 的元组                | 普通对象（没有 schema 的元组是错误）                   |
 | `[...]`                         | 数组                                                   |
 | `@[K:V]` 绑定下的 `[k:v,...]`   | `Map`（字符串键；`int` 键为 `number`/`bigint`）        |
 
 基本类型提示具有权威性（`{a@int}:(1.5)`、`{a@int}:("1")` 均报错；`@str` 下未加引号的 `42` 是字符串 `"42"`）。
 非法输入抛出 `AsunError`，包括空位（`(1,,3)`、`[1,]`）、元素个数不匹配、非法转义、字符串中的原始控制字符或孤立代理项、
 引号外的 `\`、重复的字段名或 map 键、浮点溢出（`1e309`）、未闭合或嵌套的注释。嵌套深度上限为 128 层。
+
+语法 v1.7 新增以下语义检查：
+
+- **列类型（S12）。** 未加提示的字段在每一行、`@[{...}]` 的每个元素、`@[K:{...}]` 的每个值中，都必须保持其第一个非 null
+  值的种类：`[{zip}]:(90210),(007)` 报错（先是数字，后是字符串 `"007"`），而 `[{zip@str}]:(90210),(007)`、
+  `[{t}]:([1,a]),([b])` 合法。整数与浮点数可以混合。
+- **Map 键（S11）。** 省略键类型时（`@[:]`、`@[:V]`），同一个 Map 的所有键必须与第一个键同类型：`[1:x,"1":y]`、
+  `[a:1,1:2]` 报错。`@[str:...]` 把每个键都读作文本。
+- **元组需要 schema（S13）。** 只有 schema 给出字段的位置才能出现元组：`[(1,a)]`、`{t}:((1,a))`、`{t@[]}:([(1)])` 报错；
+  `{t@{x,y}}:((1,a))` 解码为 `{ t: { x: 1, y: "a" } }`。
+- **整数范围（S4）。** [-2^63, 2^64-1] 内的整数精确解码（超出安全整数范围时为 `bigint`），范围外的整数报错。
+  `@float` 下的整数字面量按浮点数读取。
 
 ### `encodeBinary(obj) → Uint8Array` — schema 内部推断
 
@@ -245,7 +291,7 @@ const rows = decodeBinary(data, "[{id@int, name@str}]");
 | `[T]`、`[]`     | 数组                       | `[1,2]`                  |
 | `[K:V]`、`[:]`  | `Map`（`K` 为 `str`/`int`）| `[a:1,b:2]`              |
 
-任何值都可以为 null，写作 `_`。v1.6 文本语法没有 `?` 后缀（`{a@str?}` 会被拒绝）；`?` 只保留在传给
+任何值都可以为 null，写作 `_`。文本语法没有 `?` 后缀（`{a@str?}` 会被拒绝）；`?` 只保留在传给
 `decodeBinary` 的 schema 字符串中，用于标记二进制的可选标记字节。
 
 ---

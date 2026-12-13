@@ -33,7 +33,7 @@ describe('header generation', () => {
 
   it('quotes schema field names with spaces, numeric strings, and specials', () => {
     const text = encodeTyped({ 'id uuid': 1, '65': 'Alice', '{}[]@"': true });
-    expect(text).toBe('{"65"@str,"id uuid"@int,"{}[]@\\\""@bool}:\n(Alice,1,true)\n');
+    expect(text).toBe('{65@str,"id uuid"@int,"{}[]@\\\""@bool}:(Alice,1,true)');
     expect(decode(text)).toEqual({ 'id uuid': 1, '65': 'Alice', '{}[]@"': true });
   });
 });
@@ -117,7 +117,7 @@ describe('string handling', () => {
   it('keeps @ as plain string content across APIs', () => {
     const obj = { message: '@Alice' };
     // v1.6: "@" (like ":") is ordinary plain-string content in data.
-    expect(encode(obj)).toBe('{message}:\n(@Alice)\n');
+    expect(encode(obj)).toBe('{message}:(@Alice)');
     expect(decode(encode(obj))).toEqual(obj);
     expect(decode(encodeTyped(obj))).toEqual(obj);
     expect(decode(encodePretty(obj))).toEqual(obj);

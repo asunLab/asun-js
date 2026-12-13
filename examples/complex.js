@@ -94,8 +94,13 @@ console.log('5. Pretty typed nested output');
     tags: ['blue', 'fast'],
   };
   const pretty = encodePrettyTyped(payload);
-  ok('pretty has newline', pretty.includes('\n'));
+  // Groups up to 100 bytes stay on one line, with ", " between elements.
+  eq('pretty inline when it fits', pretty,
+    '{service@str, profile@{host@str, port@int}, tags@[str]}:(api, (127.0.0.1, 8080), [blue, fast])');
   eq('pretty roundtrip', decode(pretty), payload);
+  const wide = { ...payload, note: 'n'.repeat(80) };
+  ok('pretty expands wide data', encodePrettyTyped(wide).includes('\n  (\n    api,\n'));
+  eq('pretty wide roundtrip', decode(encodePrettyTyped(wide)), wide);
 }
 
 console.log('6. Strings and escapes');

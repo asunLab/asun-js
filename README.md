@@ -34,7 +34,9 @@ ASUN declares the schema **once** and streams data as compact tuples:
 
 Zero-dependency JavaScript/TypeScript library for **ASUN** (Array-Schema Unified Notation) — a token-efficient, schema-driven data format for LLM interactions and large-scale data transfer.
 
-The text codec implements the **ASUN text grammar v1.6** (`conformance/GRAMMAR.abnf`) and passes the full conformance suite (415 decode cases, 162 encode round-trip cases).
+The text codec implements the **ASUN text grammar v1.7** (`conformance/GRAMMAR.abnf`) and passes the full conformance suite (468 decode cases, 162 encode round-trip cases). The encoders write the
+**canonical text encoding** (`conformance/canonical/CANONICAL.md`, rules C1–C13): one byte-exact form per value, shared
+by every ASUN encoder.
 
 `@athanx/asun` is the official runtime for both JavaScript and TypeScript users. It ships ESM/CJS builds and bundled `.d.ts` type declarations in a single package, so there is no separate `asun-ts` package to install.
 
@@ -122,8 +124,8 @@ console.log(decodeBinary(blob, "[{id@int, name@str, score@float}]")); // binary 
 
 | JS value                        | Inferred binding                           | Written as          |
 | ------------------------------- | ------------------------------------------ | ------------------- |
-| whole `number`, `bigint`        | `int`                                      | `42`                |
-| fractional `number`             | `float`                                    | `3.5`, `1.5e-7`     |
+| safe-integer `number`, `bigint` | `int`                                      | `42`                |
+| any other `number` (fractional, `-0`, beyond ±(2^53−1)) | `float`            | `3.5`, `-0.0`, `1e16` |
 | `true` / `false`                | `bool`                                     | `true`              |
 | `string`                        | `str`                                      | `Alice`, `"a,b"`    |
 | `null` / `undefined`            | no hint                                    | `_`                 |
@@ -132,9 +134,26 @@ console.log(decodeBinary(blob, "[{id@int, name@str, score@float}]")); // binary 
 | `Map`                           | `@[K:V]` (always emitted)                  | `[k:v,...]`         |
 
 - The schema is inferred from **every** row of an object array (and every element of a nested array), so it fits all of them: a field that is `null` in row 1 and an object in row 2 still gets `@{...}`; a key missing from some rows is written as `_`.
-- Scalar hints are only emitted by `encodeTyped`, and only for uniform fields: `int` mixed with `float` becomes `float`; other mixtures (or all-null fields) get no hint.
-- Values ASUN cannot represent throw `AsunError`: `NaN`/`Infinity`, strings with lone surrogates, a field mixing objects/maps with other kinds, `Map` keys that are not strings or integers, a top-level `Map`, and top-level arrays mixing objects with other values (rows are never null).
-- `-0` is written `0`.
+- Every object field is a **column** (grammar v1.7 S12): its non-null values, across all rows and all elements of an
+  object array or map, must have one kind — number (`number` and `bigint`, integer or not), string, boolean, object,
+  array or `Map`. `[{zip: 90210}, {zip: "007"}]` and `[{v: 1}, {v: [1]}]` throw `AsunError` (`mixed-column`). Array
+  elements and map values are not columns and may mix: `{v: [1, "a", true]}` is fine.
+- Scalar hints are only emitted by `encodeTyped`, and only for uniform fields: `int` mixed with `float` becomes `float`;
+  array elements or map values of mixed kinds (and all-null fields) get no hint.
+- Values ASUN cannot represent throw `AsunError`: `NaN`/`Infinity`, strings with lone surrogates, a column that mixes
+  kinds (above), `Map` keys that are not strings or integers (an integer key must be a safe-integer `number` or a
+  `bigint`), a `Map` whose keys mix integers and strings (`mixed-keys`), two keys that write the same text (`1` and
+  `1n`), a top-level `Map`, and a top-level array that holds an object or `Map` anywhere (`[{a:1}, null]`,
+  `[[{a:1}]]`) without being all objects (rows are never null, and a plain array has no place for a binding).
+- Numbers: integers are plain decimal. Floats use the shortest round-trip digits, as plain decimal for `1e-5 <= |x| < 1e16`
+  (`0.1`, `123.25`, `9007199254740992.0`) and in exponent form otherwise, with no `+` (`1e16`, `1e21`, `1.5e-7`, `1e-6`).
+  `-0` is the float `-0.0`. A safe integer never gets `.0`, even in a `@float` field (`[1,2.5]` is `@[float]`).
+- `Map` entries are written with sorted keys, whatever the insertion order: integer keys numerically, string keys by
+  Unicode code point (UTF-8 byte order, not JS's UTF-16 string order). Object values of a map merge in that order. The
+  keys of one map are all integers or all strings; maps in different rows may differ.
+- Field names matching `[A-Za-z0-9_]+` are written bare (`65`, `007`, `true`); other names are quoted. Fields follow JS
+  property order, so integer-like keys such as `"65"` come first.
+- `encode` / `encodeTyped` output has no whitespace or newlines outside strings and no trailing newline.
 
 ### `encode(value) → string`
 
@@ -142,13 +161,13 @@ Serialize a value to ASUN text with an **inferred schema without scalar hints** 
 
 ```ts
 encode({ id: 1, name: "Alice", note: null });
-// → '{id,name,note}:\n(1,Alice,_)\n'
+// → '{id,name,note}:(1,Alice,_)'
 
 encode([{ id: 1 }, { id: 2 }]);
-// → '[{id}]:\n(1),\n(2)\n'
+// → '[{id}]:(1),(2)'
 
 encode({ zip: "02134", n: "42", flag: "true" });
-// → '{zip,n,flag}:\n(02134,"42","true")\n'   ← number/keyword look-alikes are quoted
+// → '{zip,n,flag}:(02134,"42","true")'   ← number/keyword look-alikes are quoted
 
 decode(encode({ id: 1, name: "Alice" }));
 // → { id: 1, name: 'Alice' }
@@ -162,7 +181,7 @@ Same as `encode` but emits an **inferred schema with scalar hints**:
 
 ```ts
 encodeTyped({ id: 1, name: "Alice", active: true });
-// → '{id@int,name@str,active@bool}:\n(1,Alice,true)\n'
+// → '{id@int,name@str,active@bool}:(1,Alice,true)'
 ```
 
 Nested object and array fields keep structural bindings even when scalar hints are omitted:
@@ -172,29 +191,48 @@ encode({
   profile: { host: "127.0.0.1", port: 8080 },
   tags: ["blue", "fast"],
 });
-// → '{profile@{host,port},tags@[]}:\n((127.0.0.1,8080),[blue,fast])\n'
+// → '{profile@{host,port},tags@[]}:((127.0.0.1,8080),[blue,fast])'
 ```
 
 Maps are written with a map binding:
 
 ```ts
 encodeTyped({ attrs: new Map([["age", 30], ["score", 95]]) });
-// → '{attrs@[str:int]}:\n([age:30,score:95])\n'
+// → '{attrs@[str:int]}:([age:30,score:95])'
 encode({ attrs: new Map([["age", 30]]) });
-// → '{attrs@[:]}:\n([age:30])\n'
+// → '{attrs@[:]}:([age:30])'
+encode({ m: new Map([["b", 1], ["a", 2]]) });
+// → '{m@[:]}:([a:2,b:1])'   ← keys sorted
+encode({ m: new Map([[10, 1], [2, 2]]) });
+// → '{m@[:]}:([2:2,10:1])'
+encode({ m: new Map([["b", 1], [10, 2]]) });
+// throws AsunError (mixed-keys): one map cannot mix integer and string keys
 ```
 
 ### `encodePretty(obj) → string`
 
-Pretty-printed ASUN text with **inferred untyped** schema.
+Pretty-printed ASUN text with **inferred untyped** schema: the `encode` output in the canonical pretty layout. A group
+(`{...}`, `(...)`, `[...]`) at most 100 UTF-8 bytes wide (measured on the compact text) stays on one line with `, `
+between its elements; a wider group puts one element per line, indented by two spaces. Rows of an object array go one per
+line. There is no trailing newline, and a top-level plain array or scalar is written exactly as `encode` writes it.
+
+```ts
+encodePretty({ name: "Ann", addr: { city: "NYC", zip: 10001 }, tags: ["a", "b"] });
+// → '{name, addr@{city, zip}, tags@[]}:(Ann, (NYC, 10001), [a, b])'
+```
 
 ### `encodePrettyTyped(obj) → string`
 
-Pretty-printed ASUN text with **inferred typed** schema.
+Pretty-printed ASUN text with **inferred typed** schema (the `encodeTyped` output, same layout):
+
+```ts
+encodePrettyTyped([{ id: 1, name: "Alice" }, { id: 2, name: "Bob" }]);
+// → '[{id@int, name@str}]:\n  (1, Alice),\n  (2, Bob)'
+```
 
 ### `decode(text) → value`
 
-Deserialize ASUN text (grammar v1.6). The schema is embedded in the text itself:
+Deserialize ASUN text (grammar v1.7). The schema is embedded in the text itself:
 
 ```ts
 const rec = decode("{id@int, name@str}:\n(1,Alice)\n");
@@ -206,11 +244,10 @@ const attrs = decode("{m@[str:int]}:([age:30,score:95])").m; // Map { 'age' => 3
 | --------------------------------- | ----------------------------------------------------------- |
 | `_`                               | `null` (the only null; unquoted `null` is the string `"null"`) |
 | `true` / `false`                  | boolean                                                     |
-| JSON integer (`42`, `-7`)         | `number`, or `bigint` outside the safe-integer range        |
+| JSON integer (`42`, `-7`)         | `number`, or `bigint` outside the safe-integer range; only [-2^63, 2^64-1] is accepted |
 | JSON float (`3.5`, `1e3`)         | `number`                                                    |
 | other plain text / quoted string  | string (`007`, `12:30`, `alice@x.com` are strings)          |
-| tuple under a schema              | plain object                                                |
-| tuple without a schema (`@[]`)    | array of its positional values                              |
+| tuple under a schema              | plain object (a tuple without a schema is an error)         |
 | `[...]`                           | array                                                       |
 | `[k:v,...]` under `@[K:V]`        | `Map` (string keys; `number`/`bigint` keys for `int` keys)  |
 
@@ -218,6 +255,18 @@ Scalar hints are authoritative (`{a@int}:(1.5)` and `{a@int}:("1")` are errors; 
 Malformed input throws `AsunError`, including blank slots (`(1,,3)`, `[1,]`), element-count mismatches, invalid escapes, raw control
 characters or lone surrogates in strings, a `\` outside quotes, duplicate field names or map keys, float overflow (`1e309`), and
 unterminated or nested comments. Nesting is limited to 128 levels.
+
+Grammar v1.7 adds these semantic checks:
+
+- **Columns (S12).** An unhinted field must keep the kind of its first non-null value across every row, every element
+  of `@[{...}]` and every value of `@[K:{...}]`: `[{zip}]:(90210),(007)` is an error (a number, then the string
+  `"007"`), while `[{zip@str}]:(90210),(007)` and `[{t}]:([1,a]),([b])` are fine. Integers and floats mix.
+- **Map keys (S11).** Without a key type (`@[:]`, `@[:V]`) all keys of one map have the type of the first:
+  `[1:x,"1":y]` and `[a:1,1:2]` are errors. `@[str:...]` reads every key as text.
+- **Tuples need a schema (S13).** A tuple is only valid where a schema gives it fields: `[(1,a)]`, `{t}:((1,a))` and
+  `{t@[]}:([(1)])` are errors; `{t@{x,y}}:((1,a))` decodes to `{ t: { x: 1, y: "a" } }`.
+- **Integer range (S4).** Integers in [-2^63, 2^64-1] decode exactly (`bigint` beyond the safe range); any integer
+  outside it is an error. Under `@float` an integer literal is read as a float.
 
 ### `encodeBinary(obj) → Uint8Array`
 
@@ -249,7 +298,7 @@ const rows = decodeBinary(data, "[{id@int, name@str}]");
 | `[T]`, `[]`     | array                    | `[1,2]`                  |
 | `[K:V]`, `[:]`  | `Map` (`K` is `str`/`int`) | `[a:1,b:2]`            |
 
-Every value may be null, written `_`. There is no `?` suffix in the v1.6 text grammar (`{a@str?}` is rejected); the
+Every value may be null, written `_`. There is no `?` suffix in the text grammar (`{a@str?}` is rejected); the
 `?` notation survives only in the schema strings passed to `decodeBinary`, where it marks the binary option tag.
 
 ---
